@@ -185,6 +185,18 @@ var migrations = []migration{
 			`CREATE INDEX jobs_item ON jobs (item_id)`,
 		},
 	},
+	{
+		// Migration 5: country code extracted from provider titles
+		// ("4K-DE - Frisco King (2026) (US)"), so the library can be
+		// filtered by country. Existing rows are backfilled by
+		// Library.New using the same title parser.
+		version: 5,
+		stmts: []string{
+			`ALTER TABLE items ADD COLUMN country TEXT`,
+			`CREATE INDEX items_country ON items (kind, available, country, id)`,
+			`CREATE INDEX jobs_finished ON jobs (state, finished_at)`,
+		},
+	},
 }
 
 // migrate applies every migration with a version higher than the current

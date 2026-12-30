@@ -173,8 +173,22 @@ func (e *Engine) Cancel(jobID int64) error {
 	}
 	if active, ok := e.active[jobID]; ok {
 		active.cancel()
-	} else if err := e.removePart(relativePath); err != nil {
-		return err
+		// The row stays as 'cancelled' until the transfer ends;
+		// finish() then deletes it, so a live transfer cannot
+		// resurrect a deleted job.
+	} else {
+		if err := e.removePart(relativePath); err != nil {
+			return err
+		}
+		// Queued/paused jobs clear immediately instead of lingering
+		// as cancelled rows. Re-queueing from the library still works:
+		// the job is gone, so the one-unfinished-job check passes.
+		unlock2 := e.db.WriteLock()
+		_, derr := e.db.Exec(`DELETE FROM jobs WHERE id=? AND state='cancelled'`, jobID)
+		unlock2()
+		if derr != nil {
+			return derr
+		}
 	}
 	e.Wake()
 	e.emitState(jobID, "cancelled")
@@ -243,6 +257,23 @@ func (e *Engine) ClearCompleted() error {
 	unlock := e.db.WriteLock()
 	_, err := e.db.Exec(`DELETE FROM jobs WHERE state='completed'`)
 	unlock()
+	return err
+}
+
+// PurgeStaleJobs ages finished jobs out of the queue: completed
+// jobs after completedRetention and cancelled jobs after
+// cancelledRetention. Files on disk are never touched. This is a
+// safety net; cancellation already deletes queued/paused jobs
+// immediately and finish() deletes cancelled rows as transfers end.
+func (e *Engine) PurgeStaleJobs() error {
+	now := e.now().Unix()
+	unlock := e.db.WriteLock()
+	defer unlock()
+	_, err := e.db.Exec(`DELETE FROM jobs WHERE state='completed' AND finished_at IS NOT NULL AND finished_at<?`, now-int64(completedRetention.Seconds()))
+	if err != nil {
+		return err
+	}
+	_, err = e.db.Exec(`DELETE FROM jobs WHERE state='cancelled' AND finished_at IS NOT NULL AND finished_at<?`, now-int64(cancelledRetention.Seconds()))
 	return err
 }
 

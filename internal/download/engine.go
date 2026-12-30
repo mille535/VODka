@@ -20,7 +20,13 @@ import (
 	"vodka/internal/store"
 )
 
+// Completed jobs age out of the queue after this long; cancelled
+// jobs are removed as soon as their transfer ends (and queued or
+// paused jobs are deleted at cancel time). The purge below is the
+// safety net for anything that slipped through.
 const (
+	completedRetention = 24 * time.Hour
+	cancelledRetention = 10 * time.Minute
 	DefaultGlobalLimit = 3
 	MaxRetry           = 5
 	LargeTransferReset = int64(10 << 20)
@@ -108,6 +114,7 @@ type Engine struct {
 	diskFull     bool
 	diskNeeded   int64
 	wake         chan struct{}
+	lastPurge    time.Time
 	workers      sync.WaitGroup
 	closeOnce    sync.Once
 }
@@ -187,6 +194,9 @@ func (e *Engine) Start() error {
 	unlock()
 	if err != nil {
 		return fmt.Errorf("recover interrupted downloads: %w", err)
+	}
+	if err := e.PurgeStaleJobs(); err != nil {
+		e.log.Warn("purge stale jobs", "error", err)
 	}
 
 	e.mu.Lock()
@@ -295,6 +305,11 @@ func (e *Engine) schedule() {
 			return
 		}
 		if !diskFull && !full {
+			if e.now().Sub(e.lastPurge) > time.Minute {
+				if err := e.PurgeStaleJobs(); err == nil {
+					e.lastPurge = e.now()
+				}
+			}
 			started, err := e.dispatchOne()
 			if err != nil {
 				e.log.Error("queue dispatch", "error", e.red.Replace(err.Error()))
@@ -460,6 +475,9 @@ func (e *Engine) finish(c candidate, result transferResult) {
 	} else if state == "paused" || state == "cancelled" {
 		if state == "cancelled" {
 			_ = e.removePart(c.relativePath)
+			unlock := e.db.WriteLock()
+			_, _ = e.db.Exec(`DELETE FROM jobs WHERE id=? AND state='cancelled'`, c.id)
+			unlock()
 		}
 		e.emit(Progress{JobID: c.id, State: state, BytesDone: result.bytesDone,
 			BytesTotal: c.bytesTotal, HasTotal: c.hasTotal, UpdatedAt: e.now()})

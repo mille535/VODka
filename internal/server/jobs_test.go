@@ -95,9 +95,13 @@ func TestQueueJobsAndActions(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("move_top: %d %v", status, body)
 	}
-	// Cancel then retry then remove.
+	// Cancel removes a queued job at once; re-queue it, then remove.
 	env.do(t, "POST", "/api/jobs/actions", map[string]any{"action": "cancel", "job_ids": []int64{jobID}})
-	env.do(t, "POST", "/api/jobs/actions", map[string]any{"action": "retry", "job_ids": []int64{jobID}})
+	status, body = env.do(t, "POST", "/api/jobs", map[string]any{"item_ids": []int64{1}})
+	if status != 200 || body["queued"] != float64(1) {
+		t.Fatalf("re-queue after cancel: %d %v", status, body)
+	}
+	jobID = int64(body["job_ids"].([]any)[0].(float64))
 	status, body = env.do(t, "POST", "/api/jobs/actions", map[string]any{"action": "remove", "job_ids": []int64{jobID}})
 	if status != 200 || body["results"].([]any)[0].(map[string]any)["ok"] != true {
 		t.Fatalf("remove: %d %v", status, body)

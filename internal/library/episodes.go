@@ -118,16 +118,16 @@ func (l *Library) storeEpisodes(sourceID, seriesID int64, info *xtream.SeriesInf
 		}
 		if _, err := tx.Exec(`INSERT INTO items
 			(source_id, kind, external_key, parent_id, title,
-			 search_title, sort_title, season, episode, extension, available)
-			VALUES (?, 'episode', ?, ?, ?, ?, ?, ?, ?, ?, 1)
+			 search_title, sort_title, season, episode, extension, country, available)
+			VALUES (?, 'episode', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 			ON CONFLICT (source_id, kind, external_key) DO UPDATE SET
 				parent_id=excluded.parent_id, title=excluded.title,
 				search_title=excluded.search_title, sort_title=excluded.sort_title,
 				season=excluded.season, episode=excluded.episode,
-				extension=excluded.extension, available=1`,
+				extension=excluded.extension, country=excluded.country, available=1`,
 			sourceID, ep.ID, seriesID, title,
 			normalizeSearch(title), normalizeSort(title),
-			season, episode, ext); err != nil {
+			season, episode, ext, countryFromTitle(title)); err != nil {
 			return err
 		}
 	}

@@ -23,6 +23,7 @@ func (a *api) registerItems(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/items/{id}/episodes", a.itemEpisodes)
 	mux.HandleFunc("GET /api/items/{id}/poster", a.itemPoster)
 	mux.HandleFunc("GET /api/categories", a.listCategories)
+	mux.HandleFunc("GET /api/countries", a.listCountries)
 	mux.HandleFunc("GET /api/jobs", a.listJobs)
 }
 
@@ -95,6 +96,9 @@ func itemJSON(it library.ItemRow) map[string]any {
 	}
 	if it.Extension != "" {
 		m["extension"] = it.Extension
+	}
+	if it.Country != "" {
+		m["country"] = it.Country
 	}
 	return m
 }
@@ -170,6 +174,18 @@ func parseItemQuery(r *http.Request) (*library.ItemQuery, error) {
 			return nil, errors.New("added must be 7, 30, 90 or any")
 		}
 		q.AddedDays = n
+	}
+	if s := v.Get("country"); s != "" {
+		for _, c := range strings.Split(s, ",") {
+			c = strings.ToUpper(strings.TrimSpace(c))
+			if c == "" {
+				continue
+			}
+			if len(c) != 2 || !isAlnum(c) || c[0] < 'A' || c[0] > 'Z' || c[1] < 'A' || c[1] > 'Z' {
+				return nil, errors.New("country must be two letters")
+			}
+			q.Countries = append(q.Countries, c)
+		}
 	}
 	if s := v.Get("ext"); s != "" {
 		for _, e := range strings.Split(s, ",") {
@@ -320,6 +336,20 @@ func (a *api) listJobs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobsJSON(jobs)})
+}
+
+func (a *api) listCountries(w http.ResponseWriter, r *http.Request) {
+	kind := r.URL.Query().Get("kind")
+	rows, err := a.lib.Countries(kind)
+	if err != nil {
+		a.fail(w, http.StatusBadRequest, "bad_request", err)
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, map[string]any{"code": c.Code, "count": c.Count})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"countries": out})
 }
 
 func itemPathID(r *http.Request) (int64, error) {

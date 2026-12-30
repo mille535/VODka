@@ -44,8 +44,17 @@ func TestPauseResumeCancelRetryAndClearCompleted(t *testing.T) {
 	if err := fixture.engine.Cancel(jobID); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.engine.Retry(jobID); err != nil {
+	// Cancelling a queued job removes its row at once (no lingering
+	// cancelled entries); re-queueing from the library replaces it.
+	var remaining int
+	if err := fixture.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE id=?`, jobID).Scan(&remaining); err != nil {
 		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Errorf("cancelled job row still present (%d)", remaining)
+	}
+	if _, err := fixture.engine.QueueItem(context.Background(), 1, false); err != nil {
+		t.Fatalf("re-queue after cancel failed: %v", err)
 	}
 	fixture.start(t)
 	relative := fixture.requireHash(t)
@@ -102,5 +111,23 @@ func TestCancelledQueuedJobDeletesPart(t *testing.T) {
 	}
 	if _, err := os.Stat(part); !os.IsNotExist(err) {
 		t.Errorf("part file still exists after cancel: %v", err)
+	}
+}
+
+func TestPurgeStaleJobsAgesOutCompletedAndCancelled(t *testing.T) {
+	fixture := newDownloadFixture(t, fakeprovider.DownloadConfig{}, []byte("states"))
+	old := int64(3600 * 25) // older than the 24h completed retention
+	if _, err := fixture.db.Exec(`UPDATE jobs SET state='completed', finished_at=? WHERE id=?`, old, fixture.jobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.engine.PurgeStaleJobs(); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := fixture.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE id=?`, fixture.jobID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("stale completed job was not purged")
 	}
 }

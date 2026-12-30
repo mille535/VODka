@@ -30,7 +30,8 @@ type ItemQuery struct {
 	HasRatingMin       bool // rating_min was given (0 is a value)
 	AddedDays          int  // 7, 30 or 90; 0 means any time
 	Extensions         []string
-	Status             string // "", not_downloaded, queued, downloaded, failed
+	Countries          []string // uppercase two-letter codes, e.g. US, DE
+	Status             string   // "", not_downloaded, queued, downloaded, failed
 	IncludeUnavailable bool
 	Sort               string // title, added, year or rating (default title)
 	Desc               bool
@@ -58,6 +59,7 @@ type ItemRow struct {
 	Episode    int
 	HasEpisode bool
 	Extension  string
+	Country    string
 	HasPoster  bool
 	Available  bool
 	LoadedAt   int64 // episodes_loaded_at
@@ -137,6 +139,12 @@ func (q ItemQuery) buildWhere() (string, []any) {
 		conds = append(conds, "items.added_at>=?")
 		args = append(args, time.Now().Unix()-int64(q.AddedDays)*86400)
 	}
+	if len(q.Countries) > 0 {
+		conds = append(conds, "items.country IN ("+placeholders(len(q.Countries))+")")
+		for _, c := range q.Countries {
+			args = append(args, strings.ToUpper(c))
+		}
+	}
 	if len(q.Extensions) > 0 {
 		conds = append(conds, "items.extension IN ("+placeholders(len(q.Extensions))+")")
 		for _, e := range q.Extensions {
@@ -198,7 +206,7 @@ func (l *Library) QueryItems(q ItemQuery) ([]ItemRow, int, error) {
 		COALESCE(items.parent_id,0), COALESCE(items.category_id,0), items.title,
 		items.year, items.rating, items.added_at, items.season, items.episode,
 		items.extension, items.poster_url, items.available,
-		COALESCE(items.episodes_loaded_at,0)
+		COALESCE(items.episodes_loaded_at,0), COALESCE(items.country,'')
 		FROM items WHERE `+where+" "+orderSQL+` LIMIT ? OFFSET ?`,
 		append(append([]any{}, args...), limit, offset)...)
 	if err != nil {
@@ -219,7 +227,7 @@ func (l *Library) QueryItems(q ItemQuery) ([]ItemRow, int, error) {
 			avail   int
 		)
 		if err := rows.Scan(&r.ID, &r.SourceID, &r.Kind, &r.ParentID, &r.CategoryID,
-			&r.Title, &year, &rating, &added, &season, &episode, &ext, &poster, &avail, &r.LoadedAt); err != nil {
+			&r.Title, &year, &rating, &added, &season, &episode, &ext, &poster, &avail, &r.LoadedAt, &r.Country); err != nil {
 			return nil, 0, err
 		}
 		r.HasYear, r.Year = year != nil, intOr(year)
@@ -280,10 +288,10 @@ func (l *Library) GetItem(id int64) (ItemRow, error) {
 	err := l.db.QueryRow(`SELECT id, source_id, kind,
 		COALESCE(parent_id,0), COALESCE(category_id,0), title,
 		year, rating, added_at, season, episode,
-		extension, poster_url, available, COALESCE(episodes_loaded_at,0), external_key
+		extension, poster_url, available, COALESCE(episodes_loaded_at,0), external_key, COALESCE(country,'')
 		FROM items WHERE id=?`, id).
 		Scan(&r.ID, &r.SourceID, &r.Kind, &r.ParentID, &r.CategoryID, &r.Title,
-			&year, &rating, &added, &season, &episode, &ext, &poster, &avail, &r.LoadedAt, &r.ExternalKey)
+			&year, &rating, &added, &season, &episode, &ext, &poster, &avail, &r.LoadedAt, &r.ExternalKey, &r.Country)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ItemRow{}, ErrItemNotFound
 	}

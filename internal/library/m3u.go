@@ -186,15 +186,15 @@ type m3uWriter struct {
 const m3uItemSQL = `INSERT INTO items
 	(source_id, kind, external_key, parent_id, category_id, title,
 	 search_title, sort_title, year, rating, added_at, season, episode,
-	 extension, poster_url, stream_url, available)
-	VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?,1)
+	 extension, poster_url, stream_url, country, available)
+	VALUES (?,?,?,?,?,?,?,?,?,NULL,NULL,?,?,?,?,?, ?,1)
 	ON CONFLICT (source_id, kind, external_key) DO UPDATE SET
 		parent_id=excluded.parent_id, category_id=excluded.category_id,
 		title=excluded.title, search_title=excluded.search_title,
 		sort_title=excluded.sort_title, year=excluded.year,
 		season=excluded.season, episode=excluded.episode,
 		extension=excluded.extension, poster_url=excluded.poster_url,
-		stream_url=excluded.stream_url, available=1`
+		stream_url=excluded.stream_url, country=excluded.country, available=1`
 
 const m3uCatSQL = `INSERT INTO categories (source_id, kind, external_id, name)
 	VALUES (?,?,?,?)
@@ -249,7 +249,7 @@ func (w *m3uWriter) add(e m3u.Entry) error {
 		_, err = w.itemStmt.ExecContext(w.ctx, w.source, e.Kind, e.ExternalKey,
 			nil, catID, e.Title, normalizeSearch(e.Title), normalizeSort(e.Title),
 			nullIfZero(e.Year), nil, nil, nullIfEmpty(e.Extension),
-			nullIfEmpty(e.PosterURL), e.URL)
+			nullIfEmpty(e.PosterURL), e.URL, countryFromTitle(e.Title))
 		if err != nil {
 			return err
 		}
@@ -274,7 +274,7 @@ func (w *m3uWriter) add(e m3u.Entry) error {
 		_, err = w.itemStmt.ExecContext(w.ctx, w.source, e.Kind, e.ExternalKey,
 			seriesID, catID, e.Title, normalizeSearch(e.Title), normalizeSort(e.Title),
 			nullIfZero(e.Year), e.Season, e.Episode, nullIfEmpty(e.Extension),
-			nullIfEmpty(e.PosterURL), e.URL)
+			nullIfEmpty(e.PosterURL), e.URL, countryFromTitle(e.Title))
 		if err != nil {
 			return err
 		}
@@ -295,7 +295,7 @@ func (w *m3uWriter) seriesID(key, name, category string, year int) (int64, error
 	}
 	if _, err := w.itemStmt.ExecContext(w.ctx, w.source, "series", key,
 		nil, catID, name, normalizeSearch(name), normalizeSort(name),
-		nullIfZero(year), nil, nil, nil, nil, nil); err != nil {
+		nullIfZero(year), nil, nil, nil, nil, nil, ""); err != nil {
 		return 0, err
 	}
 	var id int64

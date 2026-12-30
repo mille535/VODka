@@ -69,7 +69,7 @@ type refreshRun struct {
 
 // New builds a Library.
 func New(db *store.DB, red *redact.Redactor, log *slog.Logger) *Library {
-	return &Library{
+	l := &Library{
 		db:       db,
 		red:      red,
 		log:      log,
@@ -77,6 +77,8 @@ func New(db *store.DB, red *redact.Redactor, log *slog.Logger) *Library {
 		runs:     map[int64]*refreshRun{},
 		deleting: map[int64]bool{},
 	}
+	l.backfillCountries()
+	return l
 }
 
 // SetFetchTimeouts overrides the timeouts used for refresh fetches:
@@ -746,18 +748,18 @@ func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieC
 		}
 		if _, err := tx.Exec(`INSERT INTO items
 			(source_id, kind, external_key, title, search_title, sort_title,
-			 year, rating, added_at, category_id, extension, poster_url, stream_url, available)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+			 year, rating, added_at, category_id, extension, poster_url, stream_url, country, available)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, ?,1)
 			ON CONFLICT (source_id, kind, external_key) DO UPDATE SET
 				title=excluded.title, search_title=excluded.search_title,
 				sort_title=excluded.sort_title, year=excluded.year,
 				rating=excluded.rating, added_at=excluded.added_at,
 				category_id=excluded.category_id, extension=excluded.extension,
 				poster_url=excluded.poster_url, stream_url=excluded.stream_url,
-				available=1`,
+				country=excluded.country, available=1`,
 			sourceID, kind, item.ExternalKey, item.Title,
 			normalizeSearch(item.Title), normalizeSort(item.Title),
-			year, rating, addedAt, catID, item.Extension, item.PosterURL, streamURL); err != nil {
+			year, rating, addedAt, catID, item.Extension, item.PosterURL, streamURL, countryFromTitle(item.Title)); err != nil {
 			return err
 		}
 	}

@@ -12,21 +12,21 @@ var nowUnix = time.Now
 // Job is one queue entry. Credentials never appear here: the job
 // stores an item reference and a relative path only.
 type Job struct {
-	ID           int64
-	ItemID       int64 // 0 = none (item removed)
-	SourceID     int64 // 0 = none
-	Title        string
-	State        string
-	Position     int64
-	BytesDone    int64
-	BytesTotal   int64
-	HasTotal     bool
-	SizeVerified bool
-	Attempts     int
-	Error        string
-	CreatedAt    int64
-	FinishedAt   int64 // 0 = not finished
-	RelativePath string
+	ID            int64
+	ItemID        int64 // 0 = none (item removed)
+	SourceID      int64 // 0 = none
+	Title         string
+	State         string
+	Position      int64
+	BytesDone     int64
+	BytesTotal    int64
+	HasTotal      bool
+	SizeVerified  bool
+	Attempts      int
+	Error         string
+	CreatedAt     int64
+	FinishedAt    int64 // 0 = not finished
+	RelativePath  string
 	NextAttemptAt int64 // 0 = not scheduled
 }
 

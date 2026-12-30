@@ -15,6 +15,7 @@ export const DEFAULTS = {
   rmin: "",
   added: "any",
   ext: [],
+  country: [],
   status: "any",
   sort: "title",
   order: "asc",
@@ -56,6 +57,7 @@ export function parseHash(hash) {
   state.rmin = p.get("rmin") || DEFAULTS.rmin;
   state.added = p.get("added") || DEFAULTS.added;
   state.ext = listParam(p, "ext");
+  state.country = listParam(p, "country");
   state.status = p.get("status") || DEFAULTS.status;
   state.sort = p.get("sort") || DEFAULTS.sort;
   state.order = p.get("order") || DEFAULTS.order;
@@ -76,6 +78,7 @@ export function formatHash(state) {
   if (state.rmin) p.set("rmin", String(state.rmin));
   if (state.added && state.added !== "any") p.set("added", state.added);
   if (state.ext && state.ext.length) p.set("ext", state.ext.join(","));
+  if (state.country && state.country.length) p.set("country", state.country.join(","));
   if (state.status && state.status !== "any") p.set("status", state.status);
   if (state.sort && state.sort !== "title") p.set("sort", state.sort);
   if (state.order && state.order !== "asc") p.set("order", state.order);
@@ -104,6 +107,7 @@ export function filterKey(state) {
     state.rmin || "",
     state.added || "any",
     (state.ext || []).join(","),
+    (state.country || []).join(","),
     state.status || "any",
     state.sort || "title",
     state.order || "asc",

@@ -4,11 +4,11 @@ package library
 // plain strings; the API validates the known keys and defaults.
 
 const (
-	SettingPlayfulMessages  = "playful_messages"
-	SettingMovieTemplate    = "movie_template"
-	SettingEpisodeTemplate  = "episode_template"
-	SettingGlobalMax        = "global_max"
-	SettingDownloadDir      = "download_dir"
+	SettingPlayfulMessages = "playful_messages"
+	SettingMovieTemplate   = "movie_template"
+	SettingEpisodeTemplate = "episode_template"
+	SettingGlobalMax       = "global_max"
+	SettingDownloadDir     = "download_dir"
 )
 
 var defaultSettings = map[string]string{

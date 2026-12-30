@@ -38,12 +38,12 @@ func (a *api) requireEngine(w http.ResponseWriter) bool {
 // queueRequest is POST /api/jobs. Exactly one of item_ids, series_id
 // or filter selects the items.
 type queueRequest struct {
-	ItemIDs      []int64          `json:"item_ids"`
-	SeriesID     int64            `json:"series_id"`
-	Season       *int             `json:"season"`
-	DownloadAgain bool            `json:"download_again"`
-	Filter       *queueFilter     `json:"filter"`
-	ExpectedCount *int            `json:"expected_count"`
+	ItemIDs       []int64      `json:"item_ids"`
+	SeriesID      int64        `json:"series_id"`
+	Season        *int         `json:"season"`
+	DownloadAgain bool         `json:"download_again"`
+	Filter        *queueFilter `json:"filter"`
+	ExpectedCount *int         `json:"expected_count"`
 }
 
 type queueFilter struct {
@@ -197,9 +197,9 @@ func (a *api) jobActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action  string  `json:"action"`
-		JobIDs  []int64 `json:"job_ids"`
-		All     bool    `json:"all"`
+		Action string  `json:"action"`
+		JobIDs []int64 `json:"job_ids"`
+		All    bool    `json:"all"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		a.fail(w, http.StatusBadRequest, "bad_request", err)
