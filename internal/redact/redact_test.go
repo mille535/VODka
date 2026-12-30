@@ -2,6 +2,7 @@ package redact_test
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -56,4 +57,27 @@ type fakeURLError struct{ op, url string }
 
 func (e *fakeURLError) Error() string {
 	return e.op + " " + e.url + ": dial tcp: connection refused"
+}
+
+// Code review item 18: error values and attributes registered with
+// log.With must be redacted too, not only string attributes.
+func TestErrorValuesAndWithAttrsRedacted(t *testing.T) {
+	var buf bytes.Buffer
+	r := redact.New()
+	r.AddSecret("hunter2")
+
+	logger := slog.New(r.Handler(slog.NewTextHandler(&buf, nil)))
+
+	// An error value: only strings were redacted before.
+	logger.Error("request failed", "error", errors.New("get http://panel/get.php?password=hunter2: dial tcp"))
+	// A value registered with With.
+	logger.With("url", "http://panel/get.php?password=hunter2").Warn("checking source")
+
+	out := buf.String()
+	if strings.Contains(out, "hunter2") {
+		t.Errorf("secret leaked into log output: %s", out)
+	}
+	if n := strings.Count(out, redact.Mask); n != 2 {
+		t.Errorf("expected two redactions, got %d in: %s", n, out)
+	}
 }

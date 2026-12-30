@@ -7,11 +7,15 @@ package xtream_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"vodka/internal/fakeprovider"
+	"vodka/internal/httpcli"
 	"vodka/internal/provider/xtream"
 )
 
@@ -443,5 +447,164 @@ func compareSeries(t *testing.T, want, got []xtream.Series) {
 			w.Year != g.Year {
 			t.Errorf("series %d: got %+v, want %+v", i, g, w)
 		}
+	}
+}
+
+// Code review item 20: a movie list larger than the old 64 MB
+// whole-response limit must import. The old code cut the response at
+// 64 MB and failed with "unexpected end of JSON input"; the list is
+// now decoded as a stream.
+func TestLargeMovieListStreams(t *testing.T) {
+	fp := fakeprovider.New()
+	ts := httptest.NewServer(fp.Handler())
+	t.Cleanup(ts.Close)
+	c, err := xtream.NewClient(ts.URL, fp.Username, fp.Password, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a list above the old 64 MB cap: 8000 entries whose names
+	// pad each entry to about 9 KB (~72 MB total).
+	var b strings.Builder
+	b.WriteByte('[')
+	const entries = 8000
+	pad := strings.Repeat("x", 9000)
+	for i := 0; i < entries; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"stream_id":%d,"name":"Movie %s %d","category_id":1}`, i, pad, i)
+	}
+	b.WriteByte(']')
+	body := b.String()
+	if int64(len(body)) <= 64<<20 {
+		t.Fatalf("test list is only %d bytes; it must exceed the old 64 MB limit", len(body))
+	}
+	fp.Override("get_vod_streams", []byte(body))
+
+	movies, skipped, err := c.Movies(context.Background())
+	if err != nil {
+		t.Fatalf("large list: %v", err)
+	}
+	if skipped != 0 || len(movies) != entries {
+		t.Errorf("got %d movies, skipped %d; want %d/0", len(movies), skipped, entries)
+	}
+	if movies[entries-1].ID == "" {
+		t.Error("last movie missing: the response was cut off")
+	}
+}
+
+// Code review item 21: a panel that starts a response and then stops
+// must fail with the idle timeout, not hang for the whole-response
+// timeout.
+func TestStalledListFailsWithNoDataError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`[{"stream_id":1,"name":"One"`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done() // then silence
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := xtream.NewClientWithOptions(srv.URL, "u", "p", "", httpcli.Options{
+		Connect: 5 * time.Second, Headers: 5 * time.Second, NoData: 150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = c.Movies(context.Background())
+	if err == nil {
+		t.Fatal("expected the stalled response to fail")
+	}
+	if !errors.Is(err, httpcli.ErrNoData) {
+		t.Errorf("err = %v, want ErrNoData", err)
+	}
+}
+
+// Code review item 21: the header timeout applies before the response
+// starts; panels that build a list first get a generous header timeout
+// but a silent one is still cut off.
+func TestHeaderTimeoutCutsOffSilentPanel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := xtream.NewClientWithOptions(srv.URL, "u", "p", "", httpcli.Options{
+		Connect: 5 * time.Second, Headers: 150 * time.Millisecond, NoData: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Authenticate(context.Background())
+	if err == nil {
+		t.Fatal("expected a header timeout")
+	}
+}
+
+// Code review item 26: panels differ in the field names for the series
+// date, year and poster. Accept added OR last_modified, year OR
+// releaseDate, poster_url OR cover. (The exact names on the user's own
+// panel still need checking against real data.)
+func TestSeriesAlternateFieldNames(t *testing.T) {
+	fp := fakeprovider.New()
+	ts := httptest.NewServer(fp.Handler())
+	t.Cleanup(ts.Close)
+	c, err := xtream.NewClient(ts.URL, fp.Username, fp.Password, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp.Override("get_series", []byte(`[
+		{"series_id":1,"name":"No added","last_modified":1600000000,"releaseDate":"2021-03-04","cover":"http://x/c.jpg"}
+	]`))
+	series, _, err := c.SeriesList(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(series) != 1 {
+		t.Fatalf("series = %d, want 1", len(series))
+	}
+	if series[0].Added.Unix() != 1600000000 {
+		t.Errorf("added = %v, want last_modified 1600000000", series[0].Added)
+	}
+	if series[0].Year != 2021 {
+		t.Errorf("year = %d, want 2021 from releaseDate", series[0].Year)
+	}
+	if series[0].PosterURL != "http://x/c.jpg" {
+		t.Errorf("poster = %q", series[0].PosterURL)
+	}
+
+	// Series details: cover instead of poster_url.
+	fp.Override("get_series_info", []byte(`{
+		"info": {"cover": "http://x/cover.jpg", "plot": "p"},
+		"episodes": {}
+	}`))
+	info, err := c.SeriesInfo(context.Background(), "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Poster != "http://x/cover.jpg" {
+		t.Errorf("poster = %q, want the cover field", info.Poster)
+	}
+}
+
+// Code review item 19: a pasted link with user info must lose the
+// credentials; error messages must not quote the raw input.
+func TestNormalizeBaseStripsUserInfo(t *testing.T) {
+	got, err := xtream.NormalizeBase("http://alice:hunter2@panel.example:8080/get.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "http://panel.example:8080" {
+		t.Errorf("base = %q, want no user info, path or query", got)
+	}
+	_, err = xtream.NormalizeBase("ftp://panel.example")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "panel.example") {
+		t.Errorf("error quotes the raw input: %v", err)
 	}
 }

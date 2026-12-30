@@ -232,11 +232,15 @@ func TestEpisodeMarkers(t *testing.T) {
 		}
 	}
 
-	// A title starting with the marker has an empty show name; the
-	// episode still parses.
+	// A title starting with the marker has no text before it; the show
+	// name falls back to tvg-name and then to the full title (code
+	// review item 14). The episode still parses.
 	entries, _ = parseAll(t, "#EXTM3U\n#EXTINF:-1,S01E02 Cold Open\nhttp://h/series/u/p/x.mkv\n")
 	if len(entries) != 1 || entries[0].Season != 1 || entries[0].Episode != 2 {
 		t.Errorf("leading marker: %+v", entries)
+	}
+	if len(entries) == 1 && entries[0].ShowName != "S01E02 Cold Open" {
+		t.Errorf("leading marker show name = %q, want the full title", entries[0].ShowName)
 	}
 
 	// No marker: season 0 under the full title.
@@ -376,5 +380,255 @@ func TestGetPhPCredentials(t *testing.T) {
 		if _, _, _, ok := m3u.GetPhPCredentials(raw); ok {
 			t.Errorf("GetPhPCredentials(%q) = ok, want false", raw)
 		}
+	}
+}
+
+// Code review item 9: episode numbers of up to four digits.
+func TestLargeEpisodeNumbers(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTINF:-1,One Piece S01E1085 Thousand Chapter\nhttp://h/dl/u/p/1.mp4\n" +
+		"#EXTINF:-1,Daily News S2024E12\nhttp://h/dl/u/p/2.mkv\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	if entries[0].Kind != m3u.KindEpisode || entries[0].Episode != 1085 || entries[0].ShowName != "One Piece" {
+		t.Errorf("S01E1085: %+v", entries[0])
+	}
+	if entries[1].Kind != m3u.KindEpisode || entries[1].Season != 2024 || entries[1].Episode != 12 {
+		t.Errorf("S2024E12: %+v", entries[1])
+	}
+	// A resolution-like string must not match the NxxNx form.
+	playlist = "#EXTM3U\n#EXTINF:-1,Movie 1920x1080\nhttp://h/dl/u/p/3.mp4\n"
+	entries, _ = parseAll(t, playlist)
+	if entries[0].Kind != m3u.KindMovie {
+		t.Errorf("1920x1080: kind = %q, want movie", entries[0].Kind)
+	}
+}
+
+// Code review item 11: a stray % is repaired instead of dropping the
+// entry; only the part after the host is touched.
+func TestStrayPercentRepaired(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTINF:-1,Pass Movie\nhttp://h/movie/alice/100%pass/1.mkv\n" +
+		"#EXTINF:-1,Hex intact\nhttp://h/movie/alice/a%20b/2.mkv\n"
+	entries, stats := parseAll(t, playlist)
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2 (stats %+v)", len(entries), stats)
+	}
+	if stats.InvalidURLs != 0 {
+		t.Errorf("invalid URLs = %d, want 0", stats.InvalidURLs)
+	}
+	if entries[0].URL != "http://h/movie/alice/100%25pass/1.mkv" {
+		t.Errorf("repaired URL = %q", entries[0].URL)
+	}
+	if entries[0].ExternalKey != "1.mkv" {
+		t.Errorf("key = %q", entries[0].ExternalKey)
+	}
+	if entries[1].URL != "http://h/movie/alice/a%20b/2.mkv" {
+		t.Errorf("valid escape changed: %q", entries[1].URL)
+	}
+	// A % in the host is not repaired: the entry stays unrecognized.
+	playlist = "#EXTM3U\n#EXTINF:-1,Bad\nhttp://%zz\n"
+	entries, stats = parseAll(t, playlist)
+	if len(entries) != 1 || entries[0].Kind != m3u.KindUnrecognized || stats.InvalidURLs != 1 {
+		t.Errorf("http://%%zz: entries=%+v stats=%+v", entries, stats)
+	}
+}
+
+// Code review item 12: #EXTGRP applies to every following entry until
+// another #EXTGRP line (an empty one clears it).
+func TestExtGRPPersists(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTGRP:First\n" +
+		"#EXTINF:-1,Movie A\nhttp://h/movie/u/p/1.mkv\n" +
+		"#EXTINF:-1,Movie B\nhttp://h/movie/u/p/2.mkv\n" +
+		"#EXTGRP:\n" +
+		"#EXTINF:-1,Movie C\nhttp://h/movie/u/p/3.mkv\n" +
+		"#EXTGRP:Second\n" +
+		"#EXTINF:-1,Movie D\nhttp://h/movie/u/p/4.mkv\n" +
+		"#EXTINF:-1 group-title=\"Own\",Movie E\nhttp://h/movie/u/p/5.mkv\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 5 {
+		t.Fatalf("entries = %d, want 5", len(entries))
+	}
+	want := []string{"First", "First", "", "Second", "Own"}
+	for i, e := range entries {
+		if e.Category != want[i] {
+			t.Errorf("entry %d category = %q, want %q", i, e.Category, want[i])
+		}
+	}
+}
+
+// Code review item 14: an episode whose title starts with the marker
+// takes the show name from tvg-name, or the full title when there is
+// no tvg-name; nameless episodes never merge into one empty series.
+func TestEpisodeWithoutShowName(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		`#EXTINF:-1 tvg-name="Some Show",S01E01 Cold Open` + "\nhttp://h/series/u/p/1.mp4\n" +
+		"#EXTINF:-1,S01E02 No Tvg Name\nhttp://h/series/u/p/2.mp4\n" +
+		"#EXTINF:-1,1x05 Pilot\nhttp://h/series/u/p/3.mp4\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 3 {
+		t.Fatalf("entries = %d, want 3", len(entries))
+	}
+	if entries[0].ShowName != "Some Show" || entries[0].NormalizedShow != "some show" {
+		t.Errorf("tvg-name show = %q, want Some Show", entries[0].ShowName)
+	}
+	if entries[1].ShowName != "S01E02 No Tvg Name" {
+		t.Errorf("fallback show = %q, want the full title", entries[1].ShowName)
+	}
+	if entries[2].ShowName != "1x05 Pilot" {
+		t.Errorf("fallback show = %q, want the full title", entries[2].ShowName)
+	}
+	if entries[1].NormalizedShow == entries[2].NormalizedShow && entries[1].NormalizedShow != "" {
+		t.Error("unrelated nameless episodes merged")
+	}
+}
+
+// Code review item 15: mangled #EXTINF lines.
+func TestMangledExtinf(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTINF: -1,Good Movie\nhttp://h/movie/u/p/1.mkv\n" + // space before the duration
+		`#EXTINF:-1 group-title="Movies "4K"",Good Movie (2020)` + "\nhttp://h/movie/u/p/2.mkv\n" + // misquoted attribute
+		`#EXTINF:-1 tvg-id,Title After Junk` + "\nhttp://h/movie/u/p/3.mkv\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 3 {
+		t.Fatalf("entries = %d, want 3", len(entries))
+	}
+	if entries[0].Title != "Good Movie" {
+		t.Errorf("title = %q, want Good Movie", entries[0].Title)
+	}
+	if entries[1].Title != "Good Movie" || entries[1].Year != 2020 {
+		t.Errorf("misquoted: title = %q year = %d, want Good Movie/2020", entries[1].Title, entries[1].Year)
+	}
+	if entries[2].Title != "Title After Junk" {
+		t.Errorf("title = %q, want Title After Junk", entries[2].Title)
+	}
+}
+
+// Code review item 24: films named like "4x4" stay movies under rule 4.
+func TestResolutionNamesStayMovies(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTINF:-1,4x4 (2019)\nhttp://h/dl/u/p/1.mp4\n" +
+		"#EXTINF:-1,10x10 (2018)\nhttp://h/dl/u/p/2.mkv\n" +
+		"#EXTINF:-1,Show 1x02 Pilot\nhttp://h/dl/u/p/3.mp4\n" +
+		"#EXTINF:-1,S01E02 Cold Open\nhttp://h/dl/u/p/4.mp4\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 4 {
+		t.Fatalf("entries = %d, want 4", len(entries))
+	}
+	kinds := []string{m3u.KindMovie, m3u.KindMovie, m3u.KindEpisode, m3u.KindEpisode}
+	for i, want := range kinds {
+		if entries[i].Kind != want {
+			t.Errorf("entry %d: kind = %q, want %q", i, entries[i].Kind, want)
+		}
+	}
+}
+
+// Code review item 25: Windows-1251 show names must stay distinct.
+func TestNormalizeShowWindows1251(t *testing.T) {
+	// "Программа" and "Первый" in Windows-1251. Both start with the
+	// same byte, and every byte is invalid UTF-8 on its own.
+	prog := string([]byte{0xef, 0xf0, 0xe8, 0xe3, 0xf0, 0xe0, 0xeb, 0xeb, 0xe0})
+	perv := string([]byte{0xef, 0xe5, 0xf0, 0xe2, 0xfb, 0xe9})
+	if m3u.NormalizeShow(prog) == m3u.NormalizeShow(perv) {
+		t.Errorf("different Windows-1251 show names merged: %q", m3u.NormalizeShow(prog))
+	}
+	// Undecodable bytes survive unchanged.
+	if !strings.Contains(m3u.NormalizeShow("Show \xff Name"), "\xff") {
+		t.Error("undecodable byte lost")
+	}
+	// Valid UTF-8 is still lowercased.
+	if m3u.NormalizeShow("ÜBER Show") != "über show" {
+		t.Errorf("utf8 lowercasing broken: %q", m3u.NormalizeShow("ÜBER Show"))
+	}
+}
+
+// Code review items 28 and 35: the series year comes from the show
+// name, and unmarked episodes with different years do not merge.
+func TestSeriesYearAndUnmarkedSeparation(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTINF:-1,The Office (2005) S01E01 Pilot\nhttp://h/series/u/p/1.mp4\n" +
+		"#EXTINF:-1,The Office (2005) S01E02 Second\nhttp://h/series/u/p/2.mp4\n" +
+		"#EXTINF:-1,Christmas Special (2019)\nhttp://h/series/u/p/3.mp4\n" +
+		"#EXTINF:-1,Christmas Special (2020)\nhttp://h/series/u/p/4.mp4\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 4 {
+		t.Fatalf("entries = %d, want 4", len(entries))
+	}
+	if entries[0].ShowYear != 2005 || entries[1].ShowYear != 2005 {
+		t.Errorf("show year = %d/%d, want 2005", entries[0].ShowYear, entries[1].ShowYear)
+	}
+	if entries[0].ShowName != "The Office (2005)" {
+		t.Errorf("show name = %q, want the year kept in it", entries[0].ShowName)
+	}
+	if entries[0].NormalizedShow != entries[1].NormalizedShow {
+		t.Error("same show split apart")
+	}
+	if entries[2].NormalizedShow == entries[3].NormalizedShow {
+		t.Error("Christmas Special (2019) and (2020) merged")
+	}
+	if entries[2].ShowYear != 2019 || entries[3].ShowYear != 2020 {
+		t.Errorf("unmarked show years = %d/%d, want 2019/2020", entries[2].ShowYear, entries[3].ShowYear)
+	}
+}
+
+// Code review item 36: tests that must catch the removal of the BOM
+// handling, the /live/ rule and the live/unrecognized counters.
+func TestCatchBOMLiveRuleAndCounters(t *testing.T) {
+	// A BOM directly in front of the first #EXTINF (a playlist without
+	// a #EXTM3U header): without BOM stripping the entry is lost.
+	playlist := "\ufeff#EXTINF:-1 group-title=\"M\",BOM Movie\nhttp://h/movie/u/p/1.mkv\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 1 || entries[0].Title != "BOM Movie" {
+		t.Fatalf("BOM entry lost: %+v", entries)
+	}
+
+	// The /live/ rule wins over the video extension (rule 3 before
+	// rule 4).
+	playlist = "#EXTM3U\n" +
+		"#EXTINF:-1,Channel HD\nhttp://h/live/u/p/1.mp4\n" +
+		"#EXTINF:-1,Odd One\nhttp://h/dl/u/p/2.xyz\n" +
+		"#EXTINF:-1,Odd Two\nhttp://h/dl/u/p/3.bin\n"
+	_, stats := parseAll(t, playlist)
+	if stats.LiveSkipped != 1 {
+		t.Errorf("live skipped = %d, want 1", stats.LiveSkipped)
+	}
+	if stats.UnrecognizedSkipped != 2 {
+		t.Errorf("unrecognized skipped = %d, want 2", stats.UnrecognizedSkipped)
+	}
+	if stats.Movies != 0 || stats.Episodes != 0 {
+		t.Errorf("stored = %+v, want 0/0", stats)
+	}
+}
+
+// LooksLikePlaylist (code review item 10).
+func TestLooksLikePlaylist(t *testing.T) {
+	yes := []string{
+		"#EXTM3U\n#EXTINF:-1,A\nhttp://h/a.mp4\n",
+		"#EXTINF:-1,no header\nhttp://h/a.mp4\n",
+		"<html>#extinf lower case</html>\n",
+	}
+	for _, s := range yes {
+		if !m3u.LooksLikePlaylist(strings.NewReader(s)) {
+			t.Errorf("LooksLikePlaylist(%q) = false, want true", s)
+		}
+	}
+	no := []string{
+		"",
+		"<html><body>404 not found</body></html>\n",
+		`{"user_info":{"auth":0}}`,
+	}
+	for _, s := range no {
+		if m3u.LooksLikePlaylist(strings.NewReader(s)) {
+			t.Errorf("LooksLikePlaylist(%q) = true, want false", s)
+		}
+	}
+	// A marker split across read boundaries is still found.
+	split := "#EXTINF:-1,x\nhttp://h/a.mp4\n"
+	r := io.MultiReader(strings.NewReader(split[:3]), strings.NewReader(split[3:]))
+	if !m3u.LooksLikePlaylist(r) {
+		t.Error("marker split across reads was missed")
 	}
 }

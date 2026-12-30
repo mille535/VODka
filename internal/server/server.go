@@ -47,7 +47,9 @@ func New(cfg *config.Config, log *slog.Logger, ui fs.FS, lib *library.Library, r
 		fileServer := http.FileServerFS(ui)
 		mux.Handle("/", fileServer)
 	}
-	handler := withCSP(mux)
+	// Host and Origin checks stop DNS rebinding and cross-site
+	// requests (spec section 10, code review item 17).
+	handler := accessControl(cfg.Listen, cfg.AllowedHosts)(withCSP(mux))
 	return &Server{
 		cfg: cfg,
 		log: log,
@@ -79,6 +81,80 @@ func isLoopback(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// accessControl returns middleware that checks the Host header against
+// the listening address and the allowed hosts, and rejects
+// state-changing requests with a foreign Origin (spec section 10).
+// A request without an Origin header (a script or curl, not a browser
+// page) is allowed: browsers always send Origin on state-changing
+// cross-site requests.
+func accessControl(listen string, allowedHosts []string) func(http.Handler) http.Handler {
+	listenHost := ""
+	if h, _, err := net.SplitHostPort(listen); err == nil {
+		listenHost = strings.ToLower(strings.Trim(h, "[]"))
+	}
+	allowed := make(map[string]bool, len(allowedHosts))
+	for _, h := range allowedHosts {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			allowed[h] = true
+		}
+	}
+	hostOK := func(hostport string) bool {
+		host := hostport
+		if h, _, err := net.SplitHostPort(hostport); err == nil {
+			host = h
+		}
+		host = strings.ToLower(strings.Trim(host, "[]"))
+		if host == "" {
+			return false
+		}
+		// localhost and IP literals cannot be used for DNS rebinding.
+		if strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil {
+			return true
+		}
+		return host == listenHost || allowed[host]
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			deny := func(code, msg string) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprintf(w, `{"error":{"code":%q,"message":%q}}`, code, msg)
+			}
+			if !hostOK(r.Host) {
+				deny("forbidden_host", "the Host header is not allowed")
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+				if origin := r.Header.Get("Origin"); origin != "" {
+					u, err := parseOriginHost(origin)
+					if err != nil || !hostOK(u) {
+						deny("forbidden_origin", "the Origin header is not allowed")
+						return
+					}
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// parseOriginHost extracts the host:port of an Origin header value.
+func parseOriginHost(origin string) (string, error) {
+	// Origin is a scheme "://" host example: no path.
+	i := strings.Index(origin, "://")
+	if i < 0 {
+		return "", fmt.Errorf("invalid origin %q", origin)
+	}
+	host := origin[i+3:]
+	if j := strings.IndexAny(host, "/?#"); j >= 0 {
+		host = host[:j]
+	}
+	if host == "" {
+		return "", fmt.Errorf("invalid origin %q", origin)
+	}
+	return host, nil
 }
 
 // Handler exposes the HTTP handler for tests.

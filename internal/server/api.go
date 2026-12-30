@@ -7,7 +7,6 @@ package server
 // credentials.
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -137,8 +136,13 @@ func (a *api) testSource(w http.ResponseWriter, r *http.Request) {
 	out := accountJSON(info.Account)
 	// An M3U playlist URL that turns out to be a working Xtream
 	// get.php URL is reported as a suggestion (spec section 4.2); the
-	// credentials themselves are never sent back.
-	if req.PlaylistURL != "" || req.Kind == "m3u_url" || req.Kind == "m3u_file" {
+	// credentials themselves are never sent back. The field belongs to
+	// M3U URL sources only (code review item 13).
+	kind := req.Kind
+	if kind == "" && req.PlaylistURL != "" {
+		kind = "m3u_url"
+	}
+	if kind == "m3u_url" {
 		out["xtream_suggestion"] = info.SuggestXtream
 		if info.SuggestXtream {
 			out["suggested_base_url"] = info.SuggestedBaseURL
@@ -160,6 +164,8 @@ func (a *api) updateSource(w http.ResponseWriter, r *http.Request) {
 		Password    *string `json:"password"`
 		UserAgent   *string `json:"user_agent"`
 		MaxParallel *int    `json:"max_parallel"`
+		// PlaylistURL edits an M3U URL source (code review item 8).
+		PlaylistURL *string `json:"playlist_url"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		a.fail(w, http.StatusBadRequest, "bad_request", err)
@@ -172,6 +178,7 @@ func (a *api) updateSource(w http.ResponseWriter, r *http.Request) {
 		Password:    req.Password,
 		UserAgent:   req.UserAgent,
 		MaxParallel: req.MaxParallel,
+		PlaylistURL: req.PlaylistURL,
 	})
 	if err != nil {
 		a.failSourceError(w, err)
@@ -203,20 +210,20 @@ func (a *api) refreshSource(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, http.StatusBadRequest, "bad_request", err)
 		return
 	}
-	if err := a.lib.BeginRefresh(id); err != nil {
+	// The refresh runs in its own goroutine with a cancellable context
+	// (StartRefresh marks the source and returns ErrRefreshInProgress
+	// when one is already running), so DeleteSource can stop it.
+	if err := a.lib.StartRefresh(id); err != nil {
 		switch {
 		case errors.Is(err, library.ErrSourceNotFound):
 			a.fail(w, http.StatusNotFound, "not_found", err)
-		case errors.Is(err, library.ErrRefreshInProgress):
+		case errors.Is(err, library.ErrRefreshInProgress), errors.Is(err, library.ErrSourceDeleting):
 			a.fail(w, http.StatusConflict, "refresh_in_progress", err)
 		default:
 			a.fail(w, http.StatusInternalServerError, "internal", err)
 		}
 		return
 	}
-	// The request context dies with the response, so the refresh gets
-	// its own context.
-	go a.lib.Refresh(context.Background(), id)
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "refresh_started"})
 }
 
@@ -226,7 +233,7 @@ func (a *api) failSourceError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, library.ErrSourceNotFound):
 		a.fail(w, http.StatusNotFound, "not_found", err)
-	case errors.Is(err, library.ErrRefreshInProgress):
+	case errors.Is(err, library.ErrRefreshInProgress), errors.Is(err, library.ErrSourceDeleting):
 		a.fail(w, http.StatusConflict, "refresh_in_progress", err)
 	case errors.Is(err, library.ErrEmptyRefresh):
 		a.fail(w, http.StatusConflict, "empty_refresh", err)
@@ -251,8 +258,11 @@ func pathID(r *http.Request) (int64, error) {
 	return id, nil
 }
 
+// maxRequestBody caps JSON request bodies; source inputs are small.
+const maxRequestBody = 1 << 20 // 1 MB
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(r.Body)
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err := dec.Decode(v); err != nil {
 		return errors.New("invalid JSON body")
 	}

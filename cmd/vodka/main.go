@@ -41,17 +41,27 @@ func run(args []string) error {
 	logger := slog.New(red.Handler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel})))
 	slog.SetDefault(logger)
 
-	db, err := store.Open(cfg.DataDir)
-	if err != nil {
-		return err
+	// Take the single-instance lock before touching the database: a
+	// second copy must never create or migrate a database that is in
+	// use (code review item 27).
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create data directory: %w", err)
 	}
-	defer db.Close()
-
 	release, err := acquireLock(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 	defer release()
+
+	// Remove leftover temporary playlist files from crashed runs; they
+	// contain stream URLs with credentials (code review item 1).
+	library.CleanupRefreshTemp(cfg.DataDir)
+
+	db, err := store.Open(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
 
 	lib := library.New(db, red, logger)
 

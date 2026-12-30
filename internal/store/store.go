@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -16,6 +17,13 @@ import (
 type DB struct {
 	*sql.DB
 	path string
+
+	// writeMu serializes write transactions across the connection
+	// pool. The DSN pragmas give every connection a 5-second busy
+	// timeout, but a long import can hold the write lock longer than
+	// that, so writers wait for each other inside the app instead of
+	// failing with "database is locked" (see PROGRESS.md, decision 7).
+	writeMu sync.Mutex
 }
 
 // Open opens (creating if needed) the database in dataDir, applies
@@ -25,34 +33,45 @@ func Open(dataDir string) (*DB, error) {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 	path := filepath.Join(dataDir, "vodka.db")
-	db, err := sql.Open("sqlite", path)
+	// The pragmas go into the DSN so every pooled connection gets
+	// them, not just the first one (WAL, foreign keys on, 5-second
+	// busy timeout, spec section 8). Running them as separate
+	// statements left every other connection with foreign keys off,
+	// so cascade deletes silently did not happen there.
+	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		db.Close()
 		return nil, fmt.Errorf("open database: %w", err)
-	}
-	// WAL mode, foreign keys on, 5-second busy timeout.
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=5000",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("apply %q: %w", pragma, err)
-		}
-	}
-	if runtime.GOOS != "windows" {
-		// Credentials are stored unencrypted; keep the file owner-only.
-		if err := os.Chmod(path, 0o600); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("set database file mode: %w", err)
-		}
 	}
 	d := &DB{DB: db, path: path}
 	if err := d.migrate(); err != nil {
 		db.Close()
 		return nil, err
 	}
+	if runtime.GOOS != "windows" {
+		// Credentials are stored unencrypted; keep the file owner-only.
+		// (The file exists now: the migration above opened a connection.)
+		if err := os.Chmod(path, 0o600); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("set database file mode: %w", err)
+		}
+	}
 	return d, nil
+}
+
+// WriteLock takes the application-wide write lock and returns the
+// function that releases it. Every write transaction in the
+// application must hold it, so long writes queue up instead of
+// colliding with the busy timeout.
+func (d *DB) WriteLock() func() {
+	d.writeMu.Lock()
+	return d.writeMu.Unlock
+}
+
+// DataDir returns the folder that holds the database file.
+func (d *DB) DataDir() string {
+	return filepath.Dir(d.path)
 }
 
 type migration struct {
@@ -147,23 +166,29 @@ func (d *DB) migrate() error {
 		if m.version <= current {
 			continue
 		}
+		unlock := d.WriteLock()
 		tx, err := d.Begin()
 		if err != nil {
+			unlock()
 			return err
 		}
 		for _, stmt := range m.stmts {
 			if _, err := tx.Exec(stmt); err != nil {
 				tx.Rollback()
+				unlock()
 				return fmt.Errorf("migration %d: %w", m.version, err)
 			}
 		}
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", m.version)); err != nil {
 			tx.Rollback()
+			unlock()
 			return fmt.Errorf("migration %d: %w", m.version, err)
 		}
 		if err := tx.Commit(); err != nil {
+			unlock()
 			return err
 		}
+		unlock()
 		current = m.version
 	}
 	return nil

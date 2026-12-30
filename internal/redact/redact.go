@@ -64,7 +64,11 @@ func (r *Redactor) Replace(s string) string {
 }
 
 // Handler returns an slog.Handler that redacts the message and every
-// string attribute value.
+// attribute value that has a text form: strings, errors and other
+// non-string values (logged with fmt formatting). Attributes added
+// with slog's With are redacted when they are registered, because the
+// base handler appends them after this handler has seen the record
+// (code review item 18).
 func (r *Redactor) Handler(base slog.Handler) slog.Handler {
 	return &handler{base: base, r: r}
 }
@@ -77,7 +81,11 @@ type handler struct {
 func (h *handler) Enabled(ctx context.Context, l slog.Level) bool { return h.base.Enabled(ctx, l) }
 
 func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &handler{base: h.base.WithAttrs(attrs), r: h.r}
+	out := make([]slog.Attr, 0, len(attrs))
+	for _, a := range attrs {
+		out = append(out, h.redactAttr(a))
+	}
+	return &handler{base: h.base.WithAttrs(out), r: h.r}
 }
 
 func (h *handler) WithGroup(name string) slog.Handler {
@@ -95,7 +103,10 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 
 func (h *handler) redactAttr(a slog.Attr) slog.Attr {
 	switch a.Value.Kind() {
-	case slog.KindString:
+	case slog.KindString, slog.KindAny:
+		// Errors and arbitrary values are logged through their text
+		// form; log.Error("x", "error", err) must not leak the
+		// password carried by err.
 		return slog.String(a.Key, h.r.Replace(a.Value.String()))
 	case slog.KindGroup:
 		args := make([]any, 0, len(a.Value.Group()))

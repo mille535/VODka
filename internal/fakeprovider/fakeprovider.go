@@ -40,8 +40,12 @@ type Server struct {
 	Password string
 	Movies   int // number of generated movies (default 3)
 	Series   int // number of generated series (default 2)
-	Mode     Mode
-	Limit    int // max simultaneous connections; 0 means unlimited
+	// MaxConnections is the account limit the panel reports; 0 means
+	// the default of 3. Tests use it to check that a source follows the
+	// provider's limit (code review item 22).
+	MaxConnections int
+	Mode           Mode
+	Limit          int // max simultaneous connections; 0 means unlimited
 	// Stall, when non-nil, makes every served request wait on this
 	// channel before responding (the "stall" switch of section 11).
 	Stall chan struct{}
@@ -166,13 +170,17 @@ func writeJSON(w http.ResponseWriter, v any) {
 func (s *Server) build(action string, q url.Values) any {
 	switch action {
 	case "":
+		maxConn := s.MaxConnections
+		if maxConn <= 0 {
+			maxConn = 3
+		}
 		return map[string]any{
 			"user_info": map[string]any{
 				"username":        s.Username,
 				"auth":            1,
 				"status":          "Active",
 				"exp_date":        1893456000, // 2030-01-01T00:00:00Z
-				"max_connections": 3,
+				"max_connections": maxConn,
 				"active_cons":     1,
 			},
 			"server_info": map[string]any{
@@ -213,16 +221,22 @@ func (s *Server) build(action string, q url.Values) any {
 		out := make([]any, 0, s.Series)
 		for i := 0; i < s.Series; i++ {
 			id := 201 + i
+			// Real panels differ in the field names they use for the
+			// series date, year and poster (code review item 26); the
+			// fake provider sends both spellings so the client tolerance
+			// is exercised. The user should verify against their own panel.
 			out = append(out, map[string]any{
-				"num":         i + 1,
-				"name":        fmt.Sprintf("Series %d", i+1),
-				"series_id":   id,
-				"category_id": 10,
-				"rating":      8.0,
-				"added":       1600000000 + int64(i)*86400,
-				"episode_num": 3,
-				"cover":       fmt.Sprintf("http://fake.example/cover%d.jpg", id),
-				"year":        2020 + i,
+				"num":           i + 1,
+				"name":          fmt.Sprintf("Series %d", i+1),
+				"series_id":     id,
+				"category_id":   10,
+				"rating":        8.0,
+				"added":         1600000000 + int64(i)*86400,
+				"last_modified": 1600000000 + int64(i)*86400,
+				"episode_num":   3,
+				"cover":         fmt.Sprintf("http://fake.example/cover%d.jpg", id),
+				"year":          2020 + i,
+				"releaseDate":   fmt.Sprintf("%d-01-15", 2020+i),
 			})
 		}
 		return out
@@ -253,6 +267,7 @@ func (s *Server) seriesInfo(id string) any {
 		"info": map[string]any{
 			"plot":       fmt.Sprintf("The story of series %d.", seriesID),
 			"poster_url": fmt.Sprintf("http://fake.example/cover%d.jpg", seriesID),
+			"cover":      fmt.Sprintf("http://fake.example/cover%d.jpg", seriesID),
 			"rating":     "8.0",
 		},
 		"seasons": []any{
@@ -337,6 +352,7 @@ var optionalKeys = map[string]bool{
 	"container_extension": true, "exp_date": true, "cover": true,
 	"plot": true, "poster_url": true, "episode_num": true,
 	"max_connections": true, "active_cons": true, "year": true,
+	"last_modified": true, "releaseDate": true,
 }
 
 // nullify walks the response and turns every optional field into null,

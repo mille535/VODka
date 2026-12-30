@@ -18,14 +18,30 @@ import (
 	"strings"
 	"time"
 
+	"vodka/internal/httpcli"
 	"vodka/internal/provider"
 )
 
 // ErrNotAuthenticated is returned when user_info.auth is not 1.
 var ErrNotAuthenticated = errors.New("xtream: not authenticated")
 
-// maxResponse is a generous cap so a broken panel cannot exhaust memory.
+// maxResponse caps the responses that are read whole (account info,
+// categories, series details). The movie and series lists are decoded
+// as a stream instead, so libraries of 200,000 items (spec goal 2)
+// are not cut off by a size limit (code review item 20).
 const maxResponse = 64 << 20 // 64 MB
+
+// DefaultTimeouts are the fetch timeouts used by NewClient. Panels may
+// build the whole list before answering, so the header timeout is
+// generous; the idle timeout guards a response that stops mid-stream
+// (code review item 21).
+func DefaultTimeouts() httpcli.Options {
+	return httpcli.Options{
+		Connect: 15 * time.Second,
+		Headers: 120 * time.Second,
+		NoData:  60 * time.Second,
+	}
+}
 
 // Client talks to one Xtream panel account.
 type Client struct {
@@ -33,12 +49,18 @@ type Client struct {
 	username  string
 	password  string
 	userAgent string
-	hc        *http.Client
+	hc        *httpcli.Client
 }
 
 // NewClient builds a client. baseURL may be given with or without a
 // scheme, a trailing slash or a path; the port is kept.
 func NewClient(baseURL, username, password, userAgent string) (*Client, error) {
+	return NewClientWithOptions(baseURL, username, password, userAgent, DefaultTimeouts())
+}
+
+// NewClientWithOptions builds a client with explicit fetch timeouts
+// (tests use short values; spec section 11).
+func NewClientWithOptions(baseURL, username, password, userAgent string, timeouts httpcli.Options) (*Client, error) {
 	base, err := NormalizeBase(baseURL)
 	if err != nil {
 		return nil, err
@@ -48,12 +70,16 @@ func NewClient(baseURL, username, password, userAgent string) (*Client, error) {
 		username:  username,
 		password:  password,
 		userAgent: userAgent,
-		hc:        &http.Client{Timeout: 30 * time.Second},
+		hc:        httpcli.New(timeouts),
 	}, nil
 }
 
 // NormalizeBase accepts a server URL with or without a scheme, trailing
-// slash or path, and keeps the port. The result has no path or query.
+// slash or path, and keeps the port. The result has no path, query or
+// user info: a pasted get.php-style link with credentials in it must
+// never be stored or echoed back (code review item 19). The error
+// messages never quote the raw input, because it may contain the
+// password (code review item 3).
 func NormalizeBase(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -64,16 +90,21 @@ func NormalizeBase(raw string) (string, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return "", fmt.Errorf("invalid server URL: %w", err)
 	}
 	if u.Host == "" {
-		return "", fmt.Errorf("invalid server URL %q: no host", raw)
+		return "", errors.New("invalid server URL: no host")
 	}
 	switch u.Scheme {
 	case "http", "https":
 	default:
-		return "", fmt.Errorf("invalid server URL %q: scheme must be http or https", raw)
+		return "", errors.New("invalid server URL: scheme must be http or https")
 	}
+	u.User = nil
 	u.Path = ""
 	u.RawPath = ""
 	u.RawQuery = ""
@@ -221,12 +252,15 @@ type rawMovie struct {
 }
 
 // Movies returns all movies and the number of malformed entries skipped.
+// The list is decoded as a stream: 200,000 movies (~70 MB of JSON) must
+// not be cut off by a response size limit (code review item 20).
 func (c *Client) Movies(ctx context.Context) ([]Movie, int, error) {
-	body, err := c.call(ctx, "get_vod_streams", nil)
+	resp, err := c.open(ctx, "get_vod_streams", nil)
 	if err != nil {
 		return nil, 0, err
 	}
-	raws, skipped, err := decodeList[rawMovie](body)
+	defer resp.Body.Close()
+	raws, skipped, err := decodeListStream[rawMovie](resp.Body)
 	if err != nil {
 		return nil, 0, fmt.Errorf("xtream: decode movies: %w", err)
 	}
@@ -277,42 +311,75 @@ type Series struct {
 }
 
 type rawSeries struct {
-	SeriesID   flexString `json:"series_id"`
-	Name       flexString `json:"name"`
-	CategoryID flexString `json:"category_id"`
-	Rating     flexFloat  `json:"rating"`
-	Added      flexTime   `json:"added"`
-	EpisodeNum flexInt    `json:"episode_num"`
-	Cover      flexString `json:"cover"`
-	Year       flexInt    `json:"year"`
+	SeriesID     flexString `json:"series_id"`
+	Name         flexString `json:"name"`
+	CategoryID   flexString `json:"category_id"`
+	Rating       flexFloat  `json:"rating"`
+	Added        flexTime   `json:"added"`
+	LastModified flexTime   `json:"last_modified"`
+	EpisodeNum   flexInt    `json:"episode_num"`
+	Cover        flexString `json:"cover"`
+	Year         flexInt    `json:"year"`
+	ReleaseDate  flexString `json:"releaseDate"`
 }
 
 // SeriesList returns all series and the number of malformed entries
 // skipped. Episodes are never crawled; they load on demand (section 4.1).
+// The list is decoded as a stream: 200,000 series must not be cut off
+// by a response size limit (code review item 20).
 func (c *Client) SeriesList(ctx context.Context) ([]Series, int, error) {
-	body, err := c.call(ctx, "get_series", nil)
+	resp, err := c.open(ctx, "get_series", nil)
 	if err != nil {
 		return nil, 0, err
 	}
-	raws, skipped, err := decodeList[rawSeries](body)
+	defer resp.Body.Close()
+	raws, skipped, err := decodeListStream[rawSeries](resp.Body)
 	if err != nil {
 		return nil, 0, fmt.Errorf("xtream: decode series: %w", err)
 	}
 	out := make([]Series, 0, len(raws))
 	for _, r := range raws {
+		added := r.Added
+		if !added.Present {
+			added = r.LastModified
+		}
+		year := r.Year.V
+		if year == 0 {
+			year = yearFromText(r.ReleaseDate.V)
+		}
 		out = append(out, Series{
 			ID:           r.SeriesID.V,
 			Name:         r.Name.V,
 			CategoryID:   r.CategoryID.V,
 			Rating:       r.Rating.V,
 			HasRating:    r.Rating.Present,
-			Added:        r.Added.V,
+			Added:        added.V,
 			EpisodeCount: r.EpisodeNum.V,
 			PosterURL:    r.Cover.V,
-			Year:         r.Year.V,
+			Year:         year,
 		})
 	}
 	return out, skipped, nil
+}
+
+// yearFromText extracts a plausible four-digit year from a free-text
+// date such as a releaseDate of "2020-05-04" (code review item 26).
+func yearFromText(s string) int {
+	for i := 0; i+4 <= len(s); i++ {
+		y, err := strconv.Atoi(s[i : i+4])
+		if err != nil || y < 1900 || y > time.Now().Year()+1 {
+			continue
+		}
+		// The four digits must not be part of a longer number.
+		if i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+			continue
+		}
+		if i+4 < len(s) && s[i+4] >= '0' && s[i+4] <= '9' {
+			continue
+		}
+		return y
+	}
+	return 0
 }
 
 // Item converts the series to a shared provider item.
@@ -397,11 +464,17 @@ func parseSeriesInfo(data []byte) (*SeriesInfo, error) {
 			var info struct {
 				Plot   flexString `json:"plot"`
 				Poster flexString `json:"poster_url"`
+				Cover  flexString `json:"cover"`
 				Rating flexFloat  `json:"rating"`
 			}
 			if err := json.Unmarshal(trimmed, &info); err == nil {
 				si.Plot = info.Plot.V
-				si.Poster = info.Poster.V
+				// Panels differ in the poster field name (code review item 26).
+				if info.Poster.V != "" {
+					si.Poster = info.Poster.V
+				} else {
+					si.Poster = info.Cover.V
+				}
 				si.Rating = info.Rating.V
 			}
 		}
@@ -518,8 +591,50 @@ func decodeList[T any](body []byte) ([]T, int, error) {
 	return out, skipped, nil
 }
 
-// call performs one player_api.php request. Action may be empty.
-func (c *Client) call(ctx context.Context, action string, extra url.Values) ([]byte, error) {
+// decodeListStream decodes a JSON array from a stream one element at a
+// time, so a list of 200,000 entries never needs the whole response in
+// memory (code review item 20). Malformed entries are skipped and
+// counted like decodeList.
+func decodeListStream[T any](r io.Reader) ([]T, int, error) {
+	dec := json.NewDecoder(r)
+	tok, err := dec.Token()
+	if err == io.EOF {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if tok == nil { // top-level null
+		return nil, 0, nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return nil, 0, errors.New("expected a JSON array")
+	}
+	var out []T
+	skipped := 0
+	for dec.More() {
+		var el json.RawMessage
+		if err := dec.Decode(&el); err != nil {
+			return nil, 0, err
+		}
+		var v T
+		if err := json.Unmarshal(el, &v); err != nil {
+			skipped++
+			continue
+		}
+		out = append(out, v)
+	}
+	// Read the closing bracket so a truncated body is noticed.
+	if _, err := dec.Token(); err != nil && err != io.EOF {
+		return nil, 0, err
+	}
+	return out, skipped, nil
+}
+
+// open performs one player_api.php request and returns the response;
+// the caller must close the body. Action may be empty.
+func (c *Client) open(ctx context.Context, action string, extra url.Values) (*http.Response, error) {
 	q := url.Values{}
 	q.Set("username", c.username)
 	q.Set("password", c.password)
@@ -539,19 +654,33 @@ func (c *Client) call(ctx context.Context, action string, extra url.Values) ([]b
 	if c.userAgent != "" {
 		req.Header.Set("User-Agent", c.userAgent)
 	}
-	resp, err := c.hc.Do(req)
+	resp, err := c.hc.Do(ctx, req)
 	if err != nil {
 		// The wrapped error usually contains the URL, including the
 		// credentials. Callers must pass the error through the redactor.
 		return nil, fmt.Errorf("xtream: request failed: %w", err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("xtream: unexpected HTTP status %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// call performs one player_api.php request and reads the whole
+// response, capped at maxResponse.
+func (c *Client) call(ctx context.Context, action string, extra url.Values) ([]byte, error) {
+	resp, err := c.open(ctx, action, extra)
+	if err != nil {
+		return nil, err
+	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		return nil, fmt.Errorf("xtream: read response: %w", err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("xtream: unexpected HTTP status %d", resp.StatusCode)
+	if int64(len(body)) > maxResponse {
+		return nil, fmt.Errorf("xtream: response exceeded the %d MB size limit", maxResponse>>20)
 	}
 	return body, nil
 }

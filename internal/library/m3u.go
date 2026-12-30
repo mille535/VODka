@@ -1,42 +1,72 @@
 package library
 
 // M3U refreshing (spec sections 4.2 and 4.3). The playlist is
-// streamed line by line and written into the store in one
-// transaction; it is never held in memory as a whole, so playlists of
-// 100 MB and more import with a small heap.
+// streamed to a temp file first — a transaction held for the whole
+// download would lock every other writer (code review item 1) — and
+// then imported line by line in one transaction. The playlist is
+// never held in memory as a whole, so playlists of 100 MB and more
+// import with a small heap.
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"time"
 
+	"vodka/internal/httpcli"
 	"vodka/internal/provider/m3u"
 	"vodka/internal/store"
 )
+
+// CleanupRefreshTemp removes leftover temporary playlist files in
+// dataDir from crashed runs. They contain stream URLs with
+// credentials, so they must not survive a crash (code review item 1).
+func CleanupRefreshTemp(dataDir string) {
+	matches, err := filepath.Glob(filepath.Join(dataDir, "vodka-refresh-*.tmp"))
+	if err != nil {
+		return
+	}
+	for _, m := range matches {
+		os.Remove(m)
+	}
+}
 
 // refreshM3U fetches the source's playlist and writes movies,
 // episodes and their series in one transaction. Live and unrecognized
 // entries are counted and skipped. On any failure the old library is
 // kept and the error is stored redacted on the source.
 func (l *Library) refreshM3U(ctx context.Context, src Source) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.PlaylistURL, nil)
+	// Download outside any transaction, into a temp file in the data
+	// folder (it contains stream URLs with credentials, so it must not
+	// go to the system temp folder).
+	tmpPath, err := l.downloadPlaylist(ctx, src)
+	if err != nil {
+		// Unwrap *url.Error: the wrapper carries the request URL with
+		// the credentials (code review item 2).
+		return l.refreshFailed(src.ID, unwrapURLError(err))
+	}
+	defer os.Remove(tmpPath)
+
+	f, err := os.Open(tmpPath)
 	if err != nil {
 		return l.refreshFailed(src.ID, err)
 	}
-	if src.UserAgent != "" {
-		req.Header.Set("User-Agent", src.UserAgent)
+	defer f.Close()
+
+	// An error page, an empty body or a JSON failure document is not a
+	// playlist (code review item 10). #EXTM3U alone is not required:
+	// some playlists have no header, and a playlist of only live
+	// entries still contains #EXTINF lines.
+	if !m3u.LooksLikePlaylist(f) {
+		return l.refreshFailed(src.ID, errors.New("playlist response is not an M3U playlist (no #EXTM3U or #EXTINF found)"))
 	}
-	// No client-wide timeout: a large playlist must not be cut off.
-	resp, err := (&http.Client{}).Do(req)
-	if err != nil {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return l.refreshFailed(src.ID, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return l.refreshFailed(src.ID, fmt.Errorf("playlist request returned HTTP %d", resp.StatusCode))
 	}
 
 	w := &m3uWriter{
@@ -50,7 +80,7 @@ func (l *Library) refreshM3U(ctx context.Context, src Source) error {
 		return l.refreshFailed(src.ID, err)
 	}
 
-	parser := m3u.New(resp.Body)
+	parser := m3u.New(f)
 	for {
 		entry, err := parser.Next()
 		if err == io.EOF {
@@ -66,7 +96,7 @@ func (l *Library) refreshM3U(ctx context.Context, src Source) error {
 		}
 	}
 
-	stored, err := w.finish()
+	stored, seriesRows, err := w.finish()
 	if err != nil {
 		return l.refreshFailed(src.ID, err)
 	}
@@ -74,11 +104,54 @@ func (l *Library) refreshM3U(ctx context.Context, src Source) error {
 		"movies", parser.Stats.Movies, "episodes", parser.Stats.Episodes,
 		"live_skipped", parser.Stats.LiveSkipped,
 		"unrecognized_skipped", parser.Stats.UnrecognizedSkipped,
-		"stored", stored)
+		"invalid_urls", parser.Stats.InvalidURLs,
+		"stored_items", stored, "series_created", seriesRows)
 	return nil
 }
 
-// m3uWriter writes parsed entries into one transaction.
+// downloadPlaylist streams the source's playlist into a temp file in
+// the data folder and returns its path. The response is capped and
+// watched for stalls (code review item 6); the playlist itself is
+// never held in memory (spec section 4.2). The caller deletes the
+// file.
+func (l *Library) downloadPlaylist(ctx context.Context, src Source) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.PlaylistURL, nil)
+	if err != nil {
+		return "", err
+	}
+	if src.UserAgent != "" {
+		req.Header.Set("User-Agent", src.UserAgent)
+	}
+	// No client-wide timeout: a large playlist must not be cut off.
+	client := httpcli.New(l.m3uOpts)
+	resp, err := client.Do(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("playlist request returned HTTP %d", resp.StatusCode)
+	}
+	f, err := os.CreateTemp(l.db.DataDir(), "vodka-refresh-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temporary playlist file: %w", err)
+	}
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// m3uWriter writes parsed entries into one transaction. The
+// application-wide write lock is held for the whole transaction, so
+// other writers queue up instead of failing with "database is locked"
+// (code review item 1).
 type m3uWriter struct {
 	db       *store.DB
 	ctx      context.Context
@@ -89,6 +162,8 @@ type m3uWriter struct {
 	cats     map[string]int64 // kind+":"+group name -> category id
 	series   map[string]int64 // normalized show name -> series item id
 	stored   int              // movies + episodes stored
+	seriesCR int              // series rows created
+	unlock   func()           // the write lock, released by finish/abort
 }
 
 // m3uItemSQL upserts one item. M3U items carry no rating and no added
@@ -112,8 +187,10 @@ const m3uCatSQL = `INSERT INTO categories (source_id, kind, external_id, name)
 	ON CONFLICT (source_id, kind, external_id) DO UPDATE SET name=excluded.name`
 
 func (w *m3uWriter) begin() error {
+	w.unlock = w.db.WriteLock()
 	tx, err := w.db.BeginTx(w.ctx, nil)
 	if err != nil {
+		w.abort()
 		return err
 	}
 	w.tx = tx
@@ -121,15 +198,15 @@ func (w *m3uWriter) begin() error {
 	// items the playlist still lists. Nothing is ever deleted.
 	if _, err := tx.Exec(`UPDATE items SET available=0
 		WHERE source_id=? AND available=1`, w.source); err != nil {
-		tx.Rollback()
+		w.abort()
 		return err
 	}
 	if w.itemStmt, err = tx.Prepare(m3uItemSQL); err != nil {
-		tx.Rollback()
+		w.abort()
 		return err
 	}
 	if w.catStmt, err = tx.Prepare(m3uCatSQL); err != nil {
-		tx.Rollback()
+		w.abort()
 		return err
 	}
 	return nil
@@ -138,6 +215,11 @@ func (w *m3uWriter) begin() error {
 func (w *m3uWriter) abort() {
 	if w.tx != nil {
 		w.tx.Rollback()
+		w.tx = nil
+	}
+	if w.unlock != nil {
+		w.unlock()
+		w.unlock = nil
 	}
 }
 
@@ -161,7 +243,13 @@ func (w *m3uWriter) add(e m3u.Entry) error {
 	case m3u.KindEpisode:
 		// Episodes are grouped by show name into a series item; the
 		// series is upserted with the first episode that needs it.
-		seriesID, err := w.seriesID(e.NormalizedShow, e.ShowName, e.Category)
+		// The series year comes from the show name (code review
+		// item 28).
+		year := e.ShowYear
+		if year == 0 {
+			year = e.Year
+		}
+		seriesID, err := w.seriesID(e.NormalizedShow, e.ShowName, e.Category, year)
 		if err != nil {
 			return err
 		}
@@ -183,7 +271,7 @@ func (w *m3uWriter) add(e m3u.Entry) error {
 
 // seriesID returns the item ID of the series for a show name,
 // upserting it when it is first seen.
-func (w *m3uWriter) seriesID(key, name, category string) (int64, error) {
+func (w *m3uWriter) seriesID(key, name, category string, year int) (int64, error) {
 	if id, ok := w.series[key]; ok {
 		return id, nil
 	}
@@ -193,7 +281,7 @@ func (w *m3uWriter) seriesID(key, name, category string) (int64, error) {
 	}
 	if _, err := w.itemStmt.ExecContext(w.ctx, w.source, "series", key,
 		nil, catID, name, normalizeSearch(name), normalizeSort(name),
-		nil, nil, nil, nil, nil, nil); err != nil {
+		nullIfZero(year), nil, nil, nil, nil, nil); err != nil {
 		return 0, err
 	}
 	var id int64
@@ -203,6 +291,7 @@ func (w *m3uWriter) seriesID(key, name, category string) (int64, error) {
 		return 0, err
 	}
 	w.series[key] = id
+	w.seriesCR++
 	return id, nil
 }
 
@@ -229,32 +318,38 @@ func (w *m3uWriter) category(kind, name string) (any, error) {
 	return id, nil
 }
 
-// finish commits the transaction and records the refresh. When the
-// playlist yielded no items although the library had items, the
-// transaction is rolled back and ErrEmptyRefresh is returned, so the
-// old library is kept (spec section 4.3).
-func (w *m3uWriter) finish() (int, error) {
+// finish commits the transaction and records the refresh inside it:
+// a completed refresh can never be reported as failed (code review
+// item 16). When the playlist yielded no items although the library
+// had items, the transaction is rolled back and ErrEmptyRefresh is
+// returned, so the old library is kept (spec section 4.3).
+func (w *m3uWriter) finish() (int, int, error) {
 	if w.stored == 0 {
 		var prior int
 		if err := w.tx.QueryRow(`SELECT COUNT(*) FROM items
 			WHERE source_id=?`, w.source).Scan(&prior); err != nil {
 			w.abort()
-			return 0, err
+			return 0, 0, err
 		}
 		if prior > 0 {
 			w.abort()
-			return 0, fmt.Errorf("%w (%d items present)", ErrEmptyRefresh, prior)
+			return 0, 0, fmt.Errorf("%w (%d items present)", ErrEmptyRefresh, prior)
 		}
+	}
+	if _, err := w.tx.Exec(`UPDATE sources SET last_refresh_at=?, last_error=NULL WHERE id=?`,
+		time.Now().Unix(), w.source); err != nil {
+		w.abort()
+		return 0, 0, err
 	}
 	if err := w.tx.Commit(); err != nil {
 		w.abort()
-		return 0, err
+		return 0, 0, err
 	}
-	if _, err := w.db.Exec(`UPDATE sources SET last_refresh_at=?, last_error=NULL WHERE id=?`,
-		time.Now().Unix(), w.source); err != nil {
-		return w.stored, err
-	}
-	return w.stored, nil
+	w.tx = nil
+	unlock := w.unlock
+	w.unlock = nil
+	unlock()
+	return w.stored, w.seriesCR, nil
 }
 
 func nullIfZero(v int) any {

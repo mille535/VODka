@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"vodka/internal/httpcli"
 	"vodka/internal/provider"
 	"vodka/internal/provider/m3u"
 	"vodka/internal/provider/xtream"
@@ -31,6 +32,9 @@ var (
 	// ErrEmptyRefresh reports a refresh that returned no items although
 	// the library had items; the old library is kept.
 	ErrEmptyRefresh = errors.New("refresh returned no items; keeping the existing library")
+	// ErrSourceDeleting reports a refresh that was requested for a
+	// source that is being deleted.
+	ErrSourceDeleting = errors.New("the source is being deleted")
 )
 
 // Library is the source and refresh service.
@@ -39,13 +43,47 @@ type Library struct {
 	red *redact.Redactor
 	log *slog.Logger
 
-	mu         sync.Mutex
-	refreshing map[int64]bool
+	// m3uOpts configures the playlist download; apiOpts the Xtream
+	// API requests. Both default to the timeouts of spec section 6.3
+	// (panels get a longer header timeout); tests shorten them
+	// (SetFetchTimeouts, spec section 11).
+	m3uOpts httpcli.Options
+	apiOpts httpcli.Options
+
+	// runMu guards the refresh bookkeeping. runs holds one entry per
+	// running refresh so DeleteSource can cancel and await it (code
+	// review item 7); deleting blocks new refreshes meanwhile.
+	runMu    sync.Mutex
+	runs     map[int64]*refreshRun
+	deleting map[int64]bool
+}
+
+// refreshRun is one running refresh: its context is cancellable, and
+// done is closed when the refresh has ended.
+type refreshRun struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // New builds a Library.
 func New(db *store.DB, red *redact.Redactor, log *slog.Logger) *Library {
-	return &Library{db: db, red: red, log: log, refreshing: map[int64]bool{}}
+	return &Library{
+		db:       db,
+		red:      red,
+		log:      log,
+		apiOpts:  xtream.DefaultTimeouts(),
+		runs:     map[int64]*refreshRun{},
+		deleting: map[int64]bool{},
+	}
+}
+
+// SetFetchTimeouts overrides the timeouts used for refresh fetches:
+// m3u for playlist downloads, api for Xtream requests. Tests use
+// short values so they never wait in real time (spec section 11).
+func (l *Library) SetFetchTimeouts(m3uOpts, apiOpts httpcli.Options) {
+	l.m3uOpts = m3uOpts
+	l.apiOpts = apiOpts
 }
 
 // Source is one configured provider source. The Password is for internal
@@ -133,9 +171,10 @@ func (l *Library) GetSource(id int64) (Source, error) {
 
 // IsRefreshing reports whether a refresh is running for the source.
 func (l *Library) IsRefreshing(id int64) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.refreshing[id]
+	l.runMu.Lock()
+	defer l.runMu.Unlock()
+	_, ok := l.runs[id]
+	return ok
 }
 
 // AddSource validates and stores a source. Xtream sources are
@@ -148,16 +187,25 @@ func (l *Library) AddSource(ctx context.Context, in SourceInput) (Source, Accoun
 	}
 	switch in.Kind {
 	case "xtream":
-		info, err := l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
+		// Store the normalized form, never the raw input: a pasted
+		// get.php-style link carries the credentials (code review
+		// item 19).
+		base, err := xtream.NormalizeBase(in.BaseURL)
 		if err != nil {
 			return Source{}, AccountInfo{}, err
 		}
+		info, err := l.testXtream(ctx, base, in.Username, in.Password, in.UserAgent)
+		if err != nil {
+			return Source{}, AccountInfo{}, err
+		}
+		unlock := l.db.WriteLock()
 		res, err := l.db.Exec(`INSERT INTO sources
 			(name, kind, base_url, username, password, user_agent, max_parallel,
 			 provider_max_connections, expires_at)
 			VALUES (?,?,?,?,?,?,1,?,?)`,
-			strings.TrimSpace(in.Name), in.Kind, in.BaseURL, in.Username, in.Password,
+			strings.TrimSpace(in.Name), in.Kind, base, in.Username, in.Password,
 			in.UserAgent, info.MaxConnections, zeroNil(info.ExpiresAt))
+		unlock()
 		if err != nil {
 			return Source{}, AccountInfo{}, fmt.Errorf("store source: %w", err)
 		}
@@ -171,10 +219,12 @@ func (l *Library) AddSource(ctx context.Context, in SourceInput) (Source, Accoun
 		if err := validatePlaylistURL(playlist); err != nil {
 			return Source{}, AccountInfo{}, err
 		}
+		unlock := l.db.WriteLock()
 		res, err := l.db.Exec(`INSERT INTO sources
 			(name, kind, playlist_url, user_agent, max_parallel)
 			VALUES (?,?,?,?,1)`,
 			strings.TrimSpace(in.Name), in.Kind, playlist, in.UserAgent)
+		unlock()
 		if err != nil {
 			return Source{}, AccountInfo{}, fmt.Errorf("store source: %w", err)
 		}
@@ -187,22 +237,28 @@ func (l *Library) AddSource(ctx context.Context, in SourceInput) (Source, Accoun
 	}
 }
 
-// validatePlaylistURL checks that a playlist URL is usable.
+// validatePlaylistURL checks that a playlist URL is usable. The error
+// messages never quote the raw URL: it may contain credentials (code
+// review item 3).
 func validatePlaylistURL(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return errors.New("playlist_url is required for M3U sources")
 	}
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
-		return fmt.Errorf("invalid playlist URL: %w", err)
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fmt.Errorf("invalid playlist_url: %w", err)
 	}
 	switch u.Scheme {
 	case "http", "https":
 	default:
-		return fmt.Errorf("invalid playlist URL %q: scheme must be http or https", raw)
+		return errors.New("invalid playlist_url: scheme must be http or https")
 	}
 	if u.Host == "" {
-		return fmt.Errorf("invalid playlist URL %q: no host", raw)
+		return errors.New("invalid playlist_url: no host")
 	}
 	return nil
 }
@@ -218,15 +274,32 @@ type TestResult struct {
 	SuggestedBaseURL string
 }
 
-// TestSource checks a source without saving anything. Xtream sources
-// are authenticated against the panel; M3U playlist URLs that look
-// like get.php are tested the same way and reported as a suggestion.
+// TestSource checks a source without saving anything. The path is
+// chosen by kind, not by whether a playlist URL happens to be set
+// (code review item 13). Xtream sources are authenticated against the
+// panel; M3U playlist URLs that look like get.php are tested the same
+// way and reported as a suggestion — but only wrong credentials are
+// an error: a host with get.php and no working player_api.php still
+// imports fine as M3U (code review item 23).
 func (l *Library) TestSource(ctx context.Context, in SourceInput) (TestResult, error) {
-	if in.Kind != "" && in.Kind != "xtream" && in.Kind != "m3u_url" && in.Kind != "m3u_file" {
-		return TestResult{}, fmt.Errorf("unsupported source kind %q", in.Kind)
+	kind := in.Kind
+	if kind == "" {
+		if strings.TrimSpace(in.PlaylistURL) != "" {
+			kind = "m3u_url"
+		} else {
+			kind = "xtream"
+		}
 	}
-	if in.PlaylistURL != "" || in.Kind == "m3u_url" || in.Kind == "m3u_file" {
-		base, user, pass, ok := m3u.GetPhPCredentials(in.PlaylistURL)
+	switch kind {
+	case "xtream":
+		acct, err := l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
+		return TestResult{Account: acct}, err
+	case "m3u_url":
+		playlist := strings.TrimSpace(in.PlaylistURL)
+		if err := validatePlaylistURL(playlist); err != nil {
+			return TestResult{}, err
+		}
+		base, user, pass, ok := m3u.GetPhPCredentials(playlist)
 		if !ok {
 			// A plain playlist URL: nothing to suggest. The playlist
 			// itself is first fetched on refresh.
@@ -234,16 +307,26 @@ func (l *Library) TestSource(ctx context.Context, in SourceInput) (TestResult, e
 		}
 		acct, err := l.testXtream(ctx, base, user, pass, in.UserAgent)
 		if err != nil {
-			return TestResult{}, err
+			if errors.Is(err, xtream.ErrNotAuthenticated) {
+				return TestResult{}, err
+			}
+			return TestResult{}, nil
 		}
 		return TestResult{Account: acct, SuggestXtream: true, SuggestedBaseURL: base}, nil
+	case "m3u_file":
+		return TestResult{}, errors.New("uploaded playlist sources are not supported yet")
+	default:
+		return TestResult{}, fmt.Errorf("unsupported source kind %q", kind)
 	}
-	acct, err := l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
-	return TestResult{Account: acct}, err
 }
 
 func (l *Library) testXtream(ctx context.Context, baseURL, username, password, userAgent string) (AccountInfo, error) {
-	client, err := xtream.NewClient(baseURL, username, password, userAgent)
+	// Register the credentials before the request: Go HTTP errors
+	// contain the request URL with the password, and errors from this
+	// path reach the API response and the log (code review item 3).
+	l.red.AddSecret(username)
+	l.red.AddSecret(password)
+	client, err := xtream.NewClientWithOptions(baseURL, username, password, userAgent, l.apiOpts)
 	if err != nil {
 		return AccountInfo{}, err
 	}
@@ -283,10 +366,16 @@ type UpdateInput struct {
 	Password    *string
 	UserAgent   *string
 	MaxParallel *int
+	// PlaylistURL changes the playlist of an M3U URL source (code
+	// review item 8).
+	PlaylistURL *string
 }
 
 // UpdateSource edits a source. When credentials change they are
 // re-verified against the panel first; on failure nothing is stored.
+// The account limits and expiry reported by the panel are saved with
+// the new credentials, and max_parallel is limited to them (code
+// review item 22).
 func (l *Library) UpdateSource(ctx context.Context, id int64, in UpdateInput) (Source, error) {
 	src, err := l.GetSource(id)
 	if err != nil {
@@ -294,12 +383,23 @@ func (l *Library) UpdateSource(ctx context.Context, id int64, in UpdateInput) (S
 	}
 	name, baseURL, username := src.Name, src.BaseURL, src.Username
 	password, userAgent := src.Password, src.UserAgent
+	playlistURL := src.PlaylistURL
 	credentialsChanged := false
 	if in.Name != nil && strings.TrimSpace(*in.Name) != "" {
 		name = strings.TrimSpace(*in.Name)
 	}
 	if in.BaseURL != nil && *in.BaseURL != "" {
-		baseURL = *in.BaseURL
+		if src.Kind == "xtream" {
+			// Never store the raw input: a pasted link may carry
+			// credentials (code review item 19).
+			nb, err := xtream.NormalizeBase(*in.BaseURL)
+			if err != nil {
+				return Source{}, err
+			}
+			baseURL = nb
+		} else {
+			baseURL = *in.BaseURL
+		}
 		credentialsChanged = true
 	}
 	if in.Username != nil && *in.Username != "" {
@@ -313,31 +413,77 @@ func (l *Library) UpdateSource(ctx context.Context, id int64, in UpdateInput) (S
 	if in.UserAgent != nil {
 		userAgent = *in.UserAgent
 	}
+	if in.PlaylistURL != nil {
+		if src.Kind != "m3u_url" {
+			return Source{}, errors.New("playlist_url can only be changed for M3U URL sources")
+		}
+		playlist := strings.TrimSpace(*in.PlaylistURL)
+		if err := validatePlaylistURL(playlist); err != nil {
+			return Source{}, err
+		}
+		playlistURL = playlist
+	}
+	providerMax := src.ProviderMaxConnections
+	expiresAt := src.ExpiresAt
 	if credentialsChanged && src.Kind == "xtream" {
-		if _, err := l.testXtream(ctx, baseURL, username, password, userAgent); err != nil {
+		info, err := l.testXtream(ctx, baseURL, username, password, userAgent)
+		if err != nil {
 			return Source{}, err
 		}
 		l.red.AddSecret(username)
 		l.red.AddSecret(password)
+		if info.MaxConnections > 0 {
+			providerMax = info.MaxConnections
+		}
+		if info.ExpiresAt > 0 {
+			expiresAt = info.ExpiresAt
+		}
 	}
 	maxParallel := src.MaxParallel
 	if in.MaxParallel != nil && *in.MaxParallel >= 1 {
 		maxParallel = *in.MaxParallel
-		if src.ProviderMaxConnections > 0 && maxParallel > src.ProviderMaxConnections {
-			maxParallel = src.ProviderMaxConnections
-		}
 	}
+	if providerMax > 0 && maxParallel > providerMax {
+		maxParallel = providerMax
+	}
+	if in.PlaylistURL != nil {
+		l.red.AddSecret(playlistURL)
+	}
+	unlock := l.db.WriteLock()
 	if _, err := l.db.Exec(`UPDATE sources SET name=?, base_url=?, username=?,
-		password=?, user_agent=?, max_parallel=? WHERE id=?`,
-		name, baseURL, username, password, userAgent, maxParallel, id); err != nil {
+		password=?, user_agent=?, max_parallel=?, playlist_url=?,
+		provider_max_connections=?, expires_at=? WHERE id=?`,
+		name, baseURL, username, password, userAgent, maxParallel,
+		nullIfEmpty(playlistURL), zeroNil(int64(providerMax)), zeroNil(expiresAt), id); err != nil {
+		unlock()
 		return Source{}, fmt.Errorf("update source: %w", err)
 	}
+	unlock()
 	return l.GetSource(id)
 }
 
 // DeleteSource cancels the source's unfinished jobs and removes it.
-// Confirmation is a user-interface responsibility (see PROGRESS.md).
+// A running refresh is cancelled and awaited first: SQLite reuses
+// IDs, and the old refresh must never write into the next source
+// (code review item 7). Confirmation is a user-interface
+// responsibility (see PROGRESS.md).
 func (l *Library) DeleteSource(id int64) error {
+	l.runMu.Lock()
+	l.deleting[id] = true
+	run := l.runs[id]
+	l.runMu.Unlock()
+	if run != nil {
+		run.cancel()
+		<-run.done
+	}
+	defer func() {
+		l.runMu.Lock()
+		delete(l.deleting, id)
+		l.runMu.Unlock()
+	}()
+
+	unlock := l.db.WriteLock()
+	defer unlock()
 	tx, err := l.db.Begin()
 	if err != nil {
 		return err
@@ -348,37 +494,74 @@ func (l *Library) DeleteSource(id int64) error {
 		time.Now().Unix(), id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM sources WHERE id=?`, id); err != nil {
+	res, err := tx.Exec(`DELETE FROM sources WHERE id=?`, id)
+	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrSourceNotFound
 	}
 	return tx.Commit()
 }
 
-// BeginRefresh marks a source as refreshing. It returns
-// ErrRefreshInProgress when a refresh is already running and
-// ErrSourceNotFound for unknown IDs. Call Refresh to do the work; it
-// always clears the marker.
+// BeginRefresh marks a source as refreshing and prepares the refresh
+// run. It returns ErrRefreshInProgress when a refresh is already
+// running, ErrSourceDeleting while a delete is waiting for a running
+// refresh, and ErrSourceNotFound for unknown IDs.
 func (l *Library) BeginRefresh(id int64) error {
 	if _, err := l.GetSource(id); err != nil {
 		return err
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.refreshing[id] {
+	l.runMu.Lock()
+	defer l.runMu.Unlock()
+	if l.deleting[id] {
+		return ErrSourceDeleting
+	}
+	if _, ok := l.runs[id]; ok {
 		return ErrRefreshInProgress
 	}
-	l.refreshing[id] = true
+	ctx, cancel := context.WithCancel(context.Background())
+	l.runs[id] = &refreshRun{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	return nil
+}
+
+// StartRefresh marks the source and runs the refresh in a goroutine
+// with a cancellable context. It is the production entry point:
+// DeleteSource can cancel the refresh through the run.
+func (l *Library) StartRefresh(id int64) error {
+	if err := l.BeginRefresh(id); err != nil {
+		return err
+	}
+	go l.Refresh(context.Background(), id)
 	return nil
 }
 
 // Refresh runs the refresh for a source synchronously and clears the
-// BeginRefresh marker. It is safe to call from a goroutine.
+// BeginRefresh marker. When a run was prepared by BeginRefresh its
+// cancellable context is used, so DeleteSource can stop it. It is safe
+// to call from a goroutine.
 func (l *Library) Refresh(ctx context.Context, id int64) error {
-	defer func() {
-		l.mu.Lock()
-		delete(l.refreshing, id)
-		l.mu.Unlock()
-	}()
+	l.runMu.Lock()
+	run := l.runs[id]
+	l.runMu.Unlock()
+	effective := ctx
+	if run != nil {
+		effective = run.ctx
+	}
+	err := l.refresh(effective, id)
+	l.runMu.Lock()
+	delete(l.runs, id)
+	l.runMu.Unlock()
+	if run != nil {
+		run.cancel()
+		close(run.done)
+	}
+	return err
+}
+
+// refresh is the body of Refresh, kept separate so the bookkeeping
+// stays in one place.
+func (l *Library) refresh(ctx context.Context, id int64) error {
 	src, err := l.GetSource(id)
 	if err != nil {
 		return err
@@ -388,6 +571,14 @@ func (l *Library) Refresh(ctx context.Context, id int64) error {
 	l.red.AddSecret(src.Username)
 	l.red.AddSecret(src.Password)
 	l.red.AddSecret(src.PlaylistURL)
+	// A get.php playlist URL carries the credentials in its query. Go
+	// may rewrite the URL (upper-case scheme, escapes), so the exact
+	// playlist URL does not always match an error; register the
+	// credentials too (code review item 2).
+	if _, user, pass, ok := m3u.GetPhPCredentials(src.PlaylistURL); ok {
+		l.red.AddSecret(user)
+		l.red.AddSecret(pass)
+	}
 	switch src.Kind {
 	case "xtream":
 		return l.refreshXtream(ctx, src)
@@ -404,7 +595,13 @@ func (l *Library) Refresh(ctx context.Context, id int64) error {
 // transaction. On any failure the old library is kept and the error is
 // stored redacted on the source.
 func (l *Library) refreshXtream(ctx context.Context, src Source) error {
-	client, err := xtream.NewClient(src.BaseURL, src.Username, src.Password, src.UserAgent)
+	client, err := xtream.NewClientWithOptions(src.BaseURL, src.Username, src.Password, src.UserAgent, l.apiOpts)
+	if err != nil {
+		return l.refreshFailed(src.ID, err)
+	}
+	// Re-check the account on every refresh: the connection limit and
+	// the expiry date are updated here (code review item 22).
+	acct, err := client.Authenticate(ctx)
 	if err != nil {
 		return l.refreshFailed(src.ID, err)
 	}
@@ -444,14 +641,10 @@ func (l *Library) refreshXtream(ctx context.Context, src Source) error {
 		}
 	}
 
-	if err := l.writeXtreamRefresh(ctx, src.ID, movieCats, seriesCats, items); err != nil {
+	if err := l.writeXtreamRefresh(ctx, src.ID, movieCats, seriesCats, items, acct); err != nil {
 		return l.refreshFailed(src.ID, err)
 	}
 
-	if _, err := l.db.Exec(`UPDATE sources SET last_refresh_at=?, last_error=NULL WHERE id=?`,
-		time.Now().Unix(), src.ID); err != nil {
-		return l.refreshFailed(src.ID, err)
-	}
 	l.log.Info("refresh finished", "source_id", src.ID,
 		"movies", len(movies), "series", len(series),
 		"skipped_movies", skippedMovies, "skipped_series", skippedSeries)
@@ -461,7 +654,12 @@ func (l *Library) refreshXtream(ctx context.Context, src Source) error {
 // writeXtreamRefresh writes categories and items in one transaction:
 // existing rows are updated in place (IDs stay stable so queue entries
 // remain valid), missing rows are marked unavailable, never deleted.
-func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieCats, seriesCats []xtream.Category, items []provider.Item) error {
+// The account data and the refresh record are written inside the same
+// transaction: a completed refresh can never be reported as failed
+// (code review items 16 and 22).
+func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieCats, seriesCats []xtream.Category, items []provider.Item, acct *xtream.Account) error {
+	unlock := l.db.WriteLock()
+	defer unlock()
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -547,6 +745,22 @@ func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieC
 			return err
 		}
 	}
+
+	providerMax := any(nil)
+	if acct.ProviderMaxKnown && acct.MaxConnections > 0 {
+		providerMax = acct.MaxConnections
+	}
+	exp := any(nil)
+	if !acct.ExpDate.IsZero() {
+		exp = acct.ExpDate.Unix()
+	}
+	if _, err := tx.Exec(`UPDATE sources SET
+		provider_max_connections=COALESCE(?, provider_max_connections),
+		expires_at=COALESCE(?, expires_at),
+		last_refresh_at=?, last_error=NULL WHERE id=?`,
+		providerMax, exp, time.Now().Unix(), sourceID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -558,8 +772,23 @@ func (l *Library) refreshFailed(id int64, err error) error {
 
 func (l *Library) setRefreshError(id int64, err error) {
 	msg := l.red.Replace(err.Error())
+	unlock := l.db.WriteLock()
 	if _, werr := l.db.Exec(`UPDATE sources SET last_error=? WHERE id=?`, msg, id); werr != nil {
+		unlock()
 		l.log.Error("store refresh error", "source_id", id, "error", werr)
+		return
 	}
+	unlock()
 	l.log.Warn("refresh failed", "source_id", id, "error", msg)
+}
+
+// unwrapURLError removes the *url.Error wrapper so a stored or
+// returned error keeps the useful part without the request URL, which
+// carries the credentials (code review item 2).
+func unwrapURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
