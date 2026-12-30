@@ -1,5 +1,6 @@
 /vodka
 /vodka.exe
+/build/
 *.db
 *.db-wal
 *.db-shm
