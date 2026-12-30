@@ -1,0 +1,5 @@
+/vodka
+/vodka.exe
+*.db
+*.db-wal
+*.db-shm
