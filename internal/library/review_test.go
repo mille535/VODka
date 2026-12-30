@@ -562,6 +562,31 @@ func TestConcurrentRefreshAndWrites(t *testing.T) {
 	}
 }
 
+// Code review item A: three films whose URLs share a last path
+// segment but live in different folders import as three rows, not
+// one (the old loose key rule overwrote them).
+func TestM3USameNameDifferentFolders(t *testing.T) {
+	e := setupM3U(t)
+	e.playlist.body = "#EXTM3U\n" +
+		"#EXTINF:-1, Film One\nhttp://s/movie/u/p/1.mkv\n" +
+		"#EXTINF:-1, Film Two\nhttp://s/movie/classics/1.mkv\n" +
+		"#EXTINF:-1, Film Three\nhttp://s/movie/backup/1.mkv\n"
+	id := e.addPlaylist(t)
+	if err := e.refresh(t, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.count(t, "kind='movie' AND available=1"); got != 3 {
+		t.Errorf("movies = %d, want 3 (same-named files must not collide)", got)
+	}
+	// A refresh again keeps the three rows and adds nothing.
+	if err := e.refresh(t, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.count(t, "kind='movie' AND available=1"); got != 3 {
+		t.Errorf("movies after second refresh = %d, want 3", got)
+	}
+}
+
 // addPlaylistURL adds an M3U source with an explicit URL.
 func (e *m3uEnv) addPlaylistURL(t *testing.T, url string) int64 {
 	t.Helper()

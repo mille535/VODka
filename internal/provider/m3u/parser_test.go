@@ -335,6 +335,48 @@ func TestExternalKeys(t *testing.T) {
 	}
 }
 
+// Code review item A: the last path segment is used only for
+// Xtream-shaped URLs. Same-named files in other folders get SHA-256
+// keys and no longer overwrite each other.
+func TestExternalKeysNoCollisions(t *testing.T) {
+	playlist := "#EXTM3U\n" +
+		"#EXTINF:-1, Xtream movie\nhttp://h/movie/u/p/1.mkv\n" +
+		"#EXTINF:-1, Same name, other folder\nhttp://h/movie/classics/1.mkv\n" +
+		"#EXTINF:-1, Same name, deeper\nhttp://h/movie/u/p/sub/1.mkv\n" +
+		"#EXTINF:-1, Same name, no user\nhttp://h/movie/u/1.mkv\n" +
+		"#EXTINF:-1, Same name, tv path\nhttp://h/tv/u/p/1.mkv\n" +
+		"#EXTINF:-1, Xtream episode\nhttp://h/series/u/p/1.mkv\n"
+	entries, _ := parseAll(t, playlist)
+	if len(entries) != 6 {
+		t.Fatalf("entries = %d, want 6", len(entries))
+	}
+	if entries[0].ExternalKey != "1.mkv" {
+		t.Errorf("xtream movie key = %q, want the last segment", entries[0].ExternalKey)
+	}
+	if entries[5].ExternalKey != "1.mkv" {
+		t.Errorf("xtream episode key = %q, want the last segment", entries[5].ExternalKey)
+	}
+	// The four non-Xtream URLs must all hash, and differently.
+	seen := map[string]bool{}
+	for _, i := range []int{1, 2, 3, 4} {
+		url := []string{
+			"http://h/movie/classics/1.mkv",
+			"http://h/movie/u/p/sub/1.mkv",
+			"http://h/movie/u/1.mkv",
+			"http://h/tv/u/p/1.mkv",
+		}[i-1]
+		sum := sha256.Sum256([]byte(url))
+		want := hex.EncodeToString(sum[:])
+		if entries[i].ExternalKey != want {
+			t.Errorf("%q: key = %q, want sha256 %q", url, entries[i].ExternalKey, want)
+		}
+		if seen[entries[i].ExternalKey] {
+			t.Errorf("%q: key collides with another entry", url)
+		}
+		seen[entries[i].ExternalKey] = true
+	}
+}
+
 func TestStrayURLIgnored(t *testing.T) {
 	playlist := "#EXTM3U\nhttp://h/movie/u/p/1.mkv\n" + // no #EXTINF before it
 		"#EXTINF:-1,Real\nhttp://h/movie/u/p/2.mkv\n"

@@ -539,16 +539,17 @@ func safeExt(ext string) string {
 }
 
 // externalKey identifies an item across refreshes (spec section 4.3):
-// the last path segment of the URL when the path contains /movie/ or
-// /series/, otherwise a SHA-256 of the URL.
+// the last path segment only for Xtream-shaped URLs —
+// /movie/user/pass/file or /series/user/pass/file, four non-empty
+// segments starting with movie or series — otherwise the SHA-256 of
+// the URL. Code review item A: the previous loose rule ("the path
+// contains /movie/ or /series/") gave same-named files in different
+// folders the same key, so they overwrote each other.
 func externalKey(rawURL string, u *url.URL) string {
-	if strings.Contains(u.Path, "/movie/") || strings.Contains(u.Path, "/series/") {
-		seg := strings.TrimRight(u.Path, "/")
-		if i := strings.LastIndexByte(seg, '/'); i >= 0 {
-			if s := seg[i+1:]; s != "" {
-				return s
-			}
-		}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) == 4 && (parts[0] == "movie" || parts[0] == "series") &&
+		parts[1] != "" && parts[2] != "" && parts[3] != "" {
+		return parts[3]
 	}
 	sum := sha256.Sum256([]byte(rawURL))
 	return hex.EncodeToString(sum[:])
