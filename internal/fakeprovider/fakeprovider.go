@@ -52,6 +52,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	conns      int
+	calls      map[string]int    // action -> number of served requests
 	failStatus map[string]int    // action -> HTTP status to return
 	overrides  map[string][]byte // action (" " for no action) -> raw body
 }
@@ -92,6 +93,15 @@ func (s *Server) Connections() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.conns
+}
+
+// ActionCalls returns how many requests with the given action have
+// been served (the empty action is the no-action call). Tests use it
+// to check caching behaviour (spec section 4.1).
+func (s *Server) ActionCalls(action string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[action]
 }
 
 // Handler returns the HTTP handler implementing player_api.php.
@@ -143,6 +153,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	action := q.Get("action")
 
 	s.mu.Lock()
+	if s.calls == nil {
+		s.calls = map[string]int{}
+	}
+	s.calls[action]++
 	fail := s.failStatus[action]
 	override, hasOverride := s.overrides[action]
 	s.mu.Unlock()

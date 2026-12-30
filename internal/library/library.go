@@ -7,6 +7,7 @@ package library
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -102,6 +103,9 @@ type Source struct {
 	ExpiresAt              int64 // unix seconds, 0 = unknown
 	LastRefreshAt          int64
 	LastError              string
+	// LastRefreshStats is the JSON object the last refresh recorded:
+	// what it imported and skipped (spec section 4.2 counts).
+	LastRefreshStats string
 }
 
 // AccountInfo is what the panel reported when credentials were checked.
@@ -131,7 +135,8 @@ func (l *Library) ListSources() ([]Source, error) {
 		COALESCE(playlist_url,''),
 		COALESCE(user_agent,''), max_parallel,
 		COALESCE(provider_max_connections,0), COALESCE(expires_at,0),
-		COALESCE(last_refresh_at,0), COALESCE(last_error,'')
+		COALESCE(last_refresh_at,0), COALESCE(last_error,''),
+		COALESCE(last_refresh_stats,'')
 		FROM sources ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -142,7 +147,8 @@ func (l *Library) ListSources() ([]Source, error) {
 		var s Source
 		if err := rows.Scan(&s.ID, &s.Name, &s.Kind, &s.BaseURL, &s.Username,
 			&s.Password, &s.PlaylistURL, &s.UserAgent, &s.MaxParallel,
-			&s.ProviderMaxConnections, &s.ExpiresAt, &s.LastRefreshAt, &s.LastError); err != nil {
+			&s.ProviderMaxConnections, &s.ExpiresAt, &s.LastRefreshAt, &s.LastError,
+			&s.LastRefreshStats); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -158,11 +164,12 @@ func (l *Library) GetSource(id int64) (Source, error) {
 		COALESCE(playlist_url,''),
 		COALESCE(user_agent,''), max_parallel,
 		COALESCE(provider_max_connections,0), COALESCE(expires_at,0),
-		COALESCE(last_refresh_at,0), COALESCE(last_error,'')
+		COALESCE(last_refresh_at,0), COALESCE(last_error,''),
+		COALESCE(last_refresh_stats,'')
 		FROM sources WHERE id=?`, id).
 		Scan(&s.ID, &s.Name, &s.Kind, &s.BaseURL, &s.Username, &s.Password,
 			&s.PlaylistURL, &s.UserAgent, &s.MaxParallel, &s.ProviderMaxConnections,
-			&s.ExpiresAt, &s.LastRefreshAt, &s.LastError)
+			&s.ExpiresAt, &s.LastRefreshAt, &s.LastError, &s.LastRefreshStats)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Source{}, ErrSourceNotFound
 	}
@@ -641,7 +648,12 @@ func (l *Library) refreshXtream(ctx context.Context, src Source) error {
 		}
 	}
 
-	if err := l.writeXtreamRefresh(ctx, src.ID, movieCats, seriesCats, items, acct); err != nil {
+	if err := l.writeXtreamRefresh(ctx, src.ID, movieCats, seriesCats, items, acct, map[string]any{
+		"movies":         len(movies),
+		"series":         len(series),
+		"skipped_movies": skippedMovies,
+		"skipped_series": skippedSeries,
+	}); err != nil {
 		return l.refreshFailed(src.ID, err)
 	}
 
@@ -657,7 +669,11 @@ func (l *Library) refreshXtream(ctx context.Context, src Source) error {
 // The account data and the refresh record are written inside the same
 // transaction: a completed refresh can never be reported as failed
 // (code review items 16 and 22).
-func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieCats, seriesCats []xtream.Category, items []provider.Item, acct *xtream.Account) error {
+func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieCats, seriesCats []xtream.Category, items []provider.Item, acct *xtream.Account, stats map[string]any) error {
+	statsJSON, err := json.Marshal(stats)
+	if err != nil {
+		return err
+	}
 	unlock := l.db.WriteLock()
 	defer unlock()
 	tx, err := l.db.BeginTx(ctx, nil)
@@ -757,8 +773,8 @@ func (l *Library) writeXtreamRefresh(ctx context.Context, sourceID int64, movieC
 	if _, err := tx.Exec(`UPDATE sources SET
 		provider_max_connections=COALESCE(?, provider_max_connections),
 		expires_at=COALESCE(?, expires_at),
-		last_refresh_at=?, last_error=NULL WHERE id=?`,
-		providerMax, exp, time.Now().Unix(), sourceID); err != nil {
+		last_refresh_at=?, last_error=NULL, last_refresh_stats=? WHERE id=?`,
+		providerMax, exp, time.Now().Unix(), string(statsJSON), sourceID); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -30,6 +30,7 @@ func (a *api) register(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/sources/{id}", a.updateSource)
 	mux.HandleFunc("DELETE /api/sources/{id}", a.deleteSource)
 	mux.HandleFunc("POST /api/sources/{id}/refresh", a.refreshSource)
+	a.registerItems(mux)
 }
 
 // sourceJSON is the public shape of a source. It deliberately omits
@@ -53,6 +54,14 @@ func sourceJSON(s library.Source, refreshing bool) map[string]any {
 	}
 	if s.LastError != "" {
 		m["last_error"] = s.LastError
+	}
+	if s.LastRefreshStats != "" {
+		var stats any
+		if err := json.Unmarshal([]byte(s.LastRefreshStats), &stats); err == nil {
+			m["last_refresh_stats"] = stats
+		} else {
+			m["last_refresh_stats"] = nil
+		}
 	}
 	return m
 }

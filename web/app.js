@@ -1,0 +1,863 @@
+// VODka interface logic (spec sections 5 and 14). Every provider or
+// database string reaches the page through textContent; HTML
+// injection sinks are never used (spec section 10, guarded by
+// web_test.go). Filters, sort and page live in the URL (urlstate.js);
+// selection is pure logic (selection.js); all playful messages come
+// from messages.js.
+
+import { parseHash, formatHash, isFilterChange } from "./urlstate.js";
+import { createSelection } from "./selection.js";
+import { render as renderMessage } from "./messages.js";
+
+const viewEl = document.getElementById("view");
+const navEl = document.getElementById("nav");
+
+let state = parseHash(location.hash);
+let prevState = null;
+const selection = createSelection();
+
+let postersOn = localStorage.getItem("vodka.posters") === "1";
+let playfulOn = localStorage.getItem("vodka.playful") !== "0";
+
+// Caches for the filter controls.
+let sourcesCache = [];
+let categoriesCache = [];
+// Discards out-of-order item responses.
+let requestSeq = 0;
+
+window.addEventListener("hashchange", () => {
+  const next = parseHash(location.hash);
+  if (prevState) {
+    if (isFilterChange(prevState, next)) {
+      // The selection clears when filters change and persists while
+      // changing pages (spec section 5).
+      selection.clear();
+    } else if (prevState.page !== next.page) {
+      selection.resetAnchor();
+    }
+  }
+  prevState = state;
+  state = next;
+  renderView();
+});
+
+// updateState merges a patch into the state and puts it in the URL.
+// The hashchange handler then renders. When the hash does not change
+// there is nothing to render.
+function updateState(patch) {
+  const next = { ...state, ...patch };
+  const hash = formatHash(next);
+  if (hash === location.hash) {
+    return;
+  }
+  location.hash = hash;
+}
+
+// ---------------------------------------------------------------- DOM
+
+function el(tag, className, text) {
+  const e = document.createElement(tag);
+  if (className) e.className = className;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function button(label, className, onClick) {
+  const b = el("button", className, label);
+  b.type = "button";
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+async function fetchJSON(url, options) {
+  const resp = await fetch(url, options);
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    const msg = data && data.error ? data.error.message : "request failed";
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function showError(err) {
+  viewEl.textContent = "";
+  viewEl.append(el("p", "error", String(err && err.message ? err.message : err)));
+}
+
+// ---------------------------------------------------------------- views
+
+function renderView() {
+  // Nav highlighting; the episodes view belongs under Series.
+  const navView = state.view === "episodes" ? "series" : state.view;
+  for (const a of navEl.querySelectorAll("a")) {
+    a.classList.toggle("active", a.dataset.view === navView);
+  }
+  viewEl.textContent = "";
+  switch (state.view) {
+    case "movies":
+      renderItemsView("movie");
+      break;
+    case "series":
+      renderItemsView("series");
+      break;
+    case "episodes":
+      renderEpisodesView();
+      break;
+    case "queue":
+      renderQueueView();
+      break;
+    case "sources":
+      renderSourcesView();
+      break;
+    case "settings":
+      renderSettingsView();
+      break;
+    default:
+      renderItemsView("movie");
+  }
+}
+
+// ------------------------------------------------------- items table
+
+function itemParams(kind) {
+  const p = new URLSearchParams();
+  p.set("kind", kind);
+  if (state.q) p.set("q", state.q);
+  if (state.src.length) p.set("src", state.src.join(","));
+  if (state.cat.length) p.set("cat", state.cat.join(","));
+  if (state.yfrom) p.set("yfrom", String(state.yfrom));
+  if (state.yto) p.set("yto", String(state.yto));
+  if (state.rmin) p.set("rmin", String(state.rmin));
+  if (state.added !== "any") p.set("added", state.added);
+  if (state.ext.length) p.set("ext", state.ext.join(","));
+  if (state.status !== "any") p.set("status", state.status);
+  p.set("sort", state.sort);
+  p.set("order", state.order);
+  p.set("page", String(state.page));
+  return p.toString();
+}
+
+async function renderItemsView(kind) {
+  const toolbar = el("div", "toolbar");
+
+  // Search, debounced 250 ms (spec section 5).
+  const search = el("input", "search");
+  search.type = "search";
+  search.placeholder = "Search titles…";
+  search.value = state.q;
+  let debounce = null;
+  search.addEventListener("input", () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => updateState({ q: search.value.trim(), page: 1 }), 250);
+  });
+  toolbar.append(search);
+
+  toolbar.append(buildFilters(kind));
+
+  // Poster toggle: off by default (spec section 5).
+  const posterBtn = button("Posters: " + (postersOn ? "on" : "off"), "toggle", () => {
+    postersOn = !postersOn;
+    localStorage.setItem("vodka.posters", postersOn ? "1" : "0");
+    renderView();
+  });
+  toolbar.append(posterBtn);
+
+  // "Select all N matching" for movies, with the count and a
+  // confirmation (spec section 5). Queueing itself arrives with the
+  // download engine.
+  const selectAllBtn = el("button", "select-all", "Select all matching");
+  selectAllBtn.type = "button";
+  selectAllBtn.hidden = true;
+  let latestTotal = 0;
+  selectAllBtn.addEventListener("click", async () => {
+    if (!window.confirm("Select all " + latestTotal + " matching " + kind + "s?")) {
+      return;
+    }
+    try {
+      const p = new URLSearchParams(itemParams(kind));
+      p.set("ids", "1");
+      const data = await fetchJSON("/api/items?" + p.toString());
+      selection.selectAll(data.ids);
+      renderView();
+    } catch (err) {
+      showError(err);
+    }
+  });
+  toolbar.append(selectAllBtn);
+
+  // Selection status: a text node for the count, then the button.
+  const selectionStatus = el("span", "selection-status");
+  selectionStatus.append(document.createTextNode(""));
+  const clearSelBtn = button("Clear selection", "link", () => {
+    selection.clear();
+    renderView();
+  });
+  selectionStatus.append(clearSelBtn);
+  toolbar.append(selectionStatus);
+
+  viewEl.append(toolbar);
+
+  const tableHost = el("div", "table-host");
+  viewEl.append(tableHost);
+
+  const seq = ++requestSeq;
+  let data;
+  try {
+    data = await fetchJSON("/api/items?" + itemParams(kind));
+  } catch (err) {
+    if (seq === requestSeq) showError(err);
+    return;
+  }
+  if (seq !== requestSeq) return; // a newer request took over
+
+  latestTotal = data.total;
+  selectAllBtn.hidden = kind !== "movie" || data.total === 0;
+  selectAllBtn.textContent = "Select all " + data.total + " matching";
+  updateSelectionStatus(selectionStatus);
+
+  const items = data.items || [];
+  const pageIds = items.map((it) => it.id);
+
+  const table = el("table", "items");
+  const thead = el("thead");
+  const headRow = el("tr");
+
+  // Select-all-on-page checkbox.
+  const thAll = el("th", "check-col");
+  const allCb = el("input");
+  allCb.type = "checkbox";
+  const pageAllSelected = pageIds.length > 0 && pageIds.every((id) => selection.has(id));
+  allCb.checked = pageAllSelected;
+  allCb.addEventListener("click", () => {
+    if (pageAllSelected) {
+      for (const id of pageIds) selection.remove(id);
+    } else {
+      selection.selectAll(pageIds);
+    }
+    renderView();
+  });
+  thAll.append(allCb);
+  headRow.append(thAll);
+
+  if (postersOn) {
+    headRow.append(el("th", "poster-col", ""));
+  }
+
+  const columns = [{ key: "title", label: "Title" }];
+  columns.push({ key: "year", label: "Year" });
+  columns.push({ key: "rating", label: "Rating" });
+  columns.push({ key: "added", label: "Added" });
+  if (kind === "movie") {
+    columns.push({ key: null, label: "Type" });
+  }
+  for (const col of columns) {
+    const th = el("th");
+    if (col.key) {
+      const marker =
+        state.sort === col.key ? (state.order === "asc" ? " ▲" : " ▼") : "";
+      const label = el("span", "sort-label", col.label + marker);
+      th.append(label);
+      th.className = "sortable";
+      th.addEventListener("click", () => {
+        updateState({
+          sort: col.key,
+          order: state.sort === col.key && state.order === "asc" ? "desc" : "asc",
+          page: 1,
+        });
+      });
+    } else {
+      th.textContent = col.label;
+    }
+    headRow.append(th);
+  }
+  thead.append(headRow);
+  table.append(thead);
+
+  const tbody = el("tbody");
+  if (items.length === 0) {
+    const tr = el("tr");
+    const td = el("td", "empty", "No items match. Adjust the filters or search.");
+    td.colSpan = headRow.children.length;
+    tr.append(td);
+    tbody.append(tr);
+  }
+  items.forEach((item, index) => {
+    const tr = el("tr");
+
+    const tdCheck = el("td", "check-col");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = selection.has(item.id);
+    cb.addEventListener("click", (ev) => {
+      selection.click(item.id, index, pageIds, ev.shiftKey);
+      // The native toggle already happened; the model decides.
+      cb.checked = selection.has(item.id);
+      updateSelectionStatus(selectionStatus);
+      const nowAll = pageIds.length > 0 && pageIds.every((id) => selection.has(id));
+      allCb.checked = nowAll;
+    });
+    tdCheck.append(cb);
+    tr.append(tdCheck);
+
+    if (postersOn) {
+      const tdPoster = el("td", "poster-col");
+      if (item.poster) {
+        const img = el("img");
+        img.loading = "lazy"; // lazy loading through the server proxy
+        img.alt = "";
+        img.src = "/api/items/" + item.id + "/poster";
+        img.addEventListener("error", () => img.remove());
+        tdPoster.append(img);
+      }
+      tr.append(tdPoster);
+    }
+
+    const tdTitle = el("td", "title");
+    if (kind === "series") {
+      const link = el("a", "series-link");
+      link.href = "#/episodes/" + item.id;
+      link.textContent = item.title; // textContent only (spec section 10)
+      tdTitle.append(link);
+    } else {
+      tdTitle.textContent = item.title;
+    }
+    tr.append(tdTitle);
+
+    tr.append(el("td", "num", item.year != null ? String(item.year) : ""));
+    tr.append(el("td", "num", item.rating != null ? item.rating.toFixed(1) : ""));
+    tr.append(el("td", "num", item.added_at ? formatDate(item.added_at) : ""));
+    if (kind === "movie") {
+      tr.append(el("td", "num", item.extension || ""));
+    }
+    tbody.append(tr);
+  });
+  table.append(tbody);
+  tableHost.append(table);
+
+  // Footer: total matches and paging.
+  const pages = Math.max(1, Math.ceil(data.total / (data.page_size || 100)));
+  const footer = el("div", "footer");
+  footer.append(el("span", "total", data.total + " matches · page " + state.page + " of " + pages));
+  const prev = button("← Previous", "", () => updateState({ page: state.page - 1 }));
+  prev.disabled = state.page <= 1;
+  const next = button("Next →", "", () => updateState({ page: state.page + 1 }));
+  next.disabled = state.page >= pages;
+  footer.append(prev, next);
+  viewEl.append(footer);
+}
+
+function updateSelectionStatus(host) {
+  // The host starts with a text node for the count, then the button.
+  const n = selection.size();
+  host.firstChild.textContent = n === 0 ? "" : n + " selected · ";
+}
+
+function formatDate(unix) {
+  const d = new Date(unix * 1000);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
+// buildFilters builds the filter controls (spec section 5). Every
+// control writes into the URL state; the page resets to 1.
+function buildFilters(kind) {
+  const details = el("details", "filters");
+  details.append(el("summary", "", "Filters"));
+  const panel = el("div", "filter-panel");
+
+  // Sources: one or more.
+  const srcBox = el("div", "filter-group");
+  srcBox.append(el("div", "filter-label", "Source"));
+  const srcList = el("div", "check-list");
+  for (const s of sourcesCache) {
+    const label = el("label");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.value = String(s.id);
+    cb.checked = state.src.includes(String(s.id));
+    cb.addEventListener("change", () => {
+      updateState({ src: toggleList(state.src, String(s.id), cb.checked), page: 1 });
+    });
+    label.append(cb, document.createTextNode(" " + s.name));
+    srcList.append(label);
+  }
+  srcBox.append(srcList);
+  panel.append(srcBox);
+
+  // Categories: one or more, with a search box in the list.
+  const catBox = el("div", "filter-group");
+  catBox.append(el("div", "filter-label", "Category"));
+  const catSearch = el("input", "cat-search");
+  catSearch.type = "search";
+  catSearch.placeholder = "Find a category…";
+  const catList = el("div", "check-list");
+  const renderCats = () => {
+    catList.textContent = "";
+    const needle = catSearch.value.trim().toLowerCase();
+    for (const c of categoriesCache) {
+      if (c.kind !== kind) continue;
+      if (needle && !c.name.toLowerCase().includes(needle)) continue;
+      const label = el("label");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.value = String(c.id);
+      cb.checked = state.cat.includes(String(c.id));
+      cb.addEventListener("change", () => {
+        updateState({ cat: toggleList(state.cat, String(c.id), cb.checked), page: 1 });
+      });
+      const count = c.count > 0 ? " (" + c.count + ")" : "";
+      label.append(cb, document.createTextNode(" " + c.name + count));
+      catList.append(label);
+    }
+  };
+  catSearch.addEventListener("input", renderCats);
+  catBox.append(catSearch, catList);
+  panel.append(catBox);
+  renderCats();
+
+  // Year from and to.
+  const yearBox = el("div", "filter-group", "");
+  yearBox.append(el("div", "filter-label", "Year"));
+  const yearRow = el("div", "row");
+  const yfrom = el("input");
+  yfrom.type = "number";
+  yfrom.min = "1900";
+  yfrom.placeholder = "from";
+  yfrom.value = state.yfrom;
+  const yto = el("input");
+  yto.type = "number";
+  yto.min = "1900";
+  yto.placeholder = "to";
+  yto.value = state.yto;
+  yfrom.addEventListener("change", () => updateState({ yfrom: yfrom.value, page: 1 }));
+  yto.addEventListener("change", () => updateState({ yto: yto.value, page: 1 }));
+  yearRow.append(yfrom, yto);
+  yearBox.append(yearRow);
+  panel.append(yearBox);
+
+  // Rating minimum, 0 to 10.
+  const ratingBox = el("div", "filter-group");
+  ratingBox.append(el("div", "filter-label", "Minimum rating"));
+  const rmin = el("input");
+  rmin.type = "number";
+  rmin.min = "0";
+  rmin.max = "10";
+  rmin.step = "0.1";
+  rmin.value = state.rmin;
+  rmin.addEventListener("change", () => updateState({ rmin: rmin.value, page: 1 }));
+  ratingBox.append(rmin);
+  panel.append(ratingBox);
+
+  // Added: last 7, 30 or 90 days, or any time.
+  const addedBox = el("div", "filter-group");
+  addedBox.append(el("div", "filter-label", "Added"));
+  const added = el("select");
+  for (const [value, label] of [["any", "Any time"], ["7", "Last 7 days"], ["30", "Last 30 days"], ["90", "Last 90 days"]]) {
+    const opt = el("option", "", label);
+    opt.value = value;
+    if (state.added === value) opt.selected = true;
+    added.append(opt);
+  }
+  added.addEventListener("change", () => updateState({ added: added.value, page: 1 }));
+  addedBox.append(added);
+  panel.append(addedBox);
+
+  // File type (movies only).
+  if (kind === "movie") {
+    const extBox = el("div", "filter-group");
+    extBox.append(el("div", "filter-label", "File type"));
+    const ext = el("select");
+    const anyOpt = el("option", "", "Any");
+    anyOpt.value = "";
+    ext.append(anyOpt);
+    for (const e of ["mkv", "mp4", "avi", "mov", "wmv", "flv", "m4v", "mpg", "mpeg", "webm"]) {
+      const opt = el("option", "", e);
+      opt.value = e;
+      if (state.ext.includes(e)) opt.selected = true;
+      ext.append(opt);
+    }
+    ext.addEventListener("change", () => {
+      updateState({ ext: ext.value ? [ext.value] : [], page: 1 });
+    });
+    extBox.append(ext);
+    panel.append(extBox);
+  }
+
+  // Status (movies and episodes only; the series view has none).
+  if (kind === "movie") {
+    const statusBox = el("div", "filter-group");
+    statusBox.append(el("div", "filter-label", "Status"));
+    const status = el("select");
+    for (const [value, label] of [
+      ["any", "Any"],
+      ["not_downloaded", "Not downloaded"],
+      ["queued", "Queued"],
+      ["downloaded", "Downloaded"],
+      ["failed", "Failed"],
+    ]) {
+      const opt = el("option", "", label);
+      opt.value = value;
+      if (state.status === value) opt.selected = true;
+      status.append(opt);
+    }
+    status.addEventListener("change", () => updateState({ status: status.value, page: 1 }));
+    statusBox.append(status);
+    panel.append(statusBox);
+  }
+
+  details.append(panel);
+
+  // Load the filter lists in the background and redraw the panels
+  // when they arrive — but only when they were empty, or the redraw
+  // would loop.
+  const hadLists = sourcesCache.length > 0 || categoriesCache.length > 0;
+  loadFilterLists(kind, () => {
+    if (!hadLists && (state.view === "movies" || state.view === "series")) {
+      renderView();
+    }
+  });
+
+  return details;
+}
+
+function toggleList(list, value, add) {
+  const out = list.filter((v) => v !== value);
+  if (add) out.push(value);
+  return out;
+}
+
+async function loadFilterLists(kind, done) {
+  try {
+    const [srcData, catData] = await Promise.all([
+      fetchJSON("/api/sources"),
+      fetchJSON("/api/categories?kind=" + encodeURIComponent(kind)),
+    ]);
+    sourcesCache = srcData.sources || [];
+    categoriesCache = catData.categories || [];
+  } catch {
+    // The filters stay empty; the table still works.
+  }
+  done();
+}
+
+// -------------------------------------------------------- episodes
+
+async function renderEpisodesView() {
+  const seriesId = state.seriesId;
+  if (!seriesId) {
+    showError("No series selected.");
+    return;
+  }
+  viewEl.textContent = "";
+
+  const back = el("a", "back", "← Back to series");
+  back.href = "#/series";
+  viewEl.append(back);
+
+  const host = el("div", "episodes");
+  viewEl.append(host);
+
+  const load = async (reload) => {
+    host.textContent = "";
+    host.append(el("p", "loading", "Loading episodes…"));
+    let data;
+    try {
+      data = await fetchJSON("/api/items/" + seriesId + "/episodes" + (reload ? "?reload=1" : ""));
+    } catch (err) {
+      host.textContent = "";
+      host.append(el("p", "error", String(err.message || err)));
+      return;
+    }
+    host.textContent = "";
+    host.append(el("h2", "", data.series.title));
+    if (data.plot) host.append(el("p", "plot", data.plot));
+    const meta = el("p", "meta");
+    meta.textContent = data.cached
+      ? "Episodes from the cache (24 hours)."
+      : "Episodes loaded from the provider.";
+    host.append(meta);
+    host.append(
+      button("Reload episodes", "", () => load(true))
+    );
+
+    // Group by season.
+    const seasons = new Map();
+    for (const ep of data.episodes || []) {
+      const key = ep.season != null ? ep.season : 0;
+      if (!seasons.has(key)) seasons.set(key, []);
+      seasons.get(key).push(ep);
+    }
+    if (seasons.size === 0) {
+      host.append(el("p", "empty", "This series has no episodes."));
+      return;
+    }
+    const keys = Array.from(seasons.keys()).sort((a, b) => a - b);
+    for (const season of keys) {
+      host.append(el("h3", "", season > 0 ? "Season " + season : "Specials"));
+      const table = el("table", "episodes-table");
+      for (const ep of seasons.get(season)) {
+        const tr = el("tr");
+        tr.append(el("td", "num", ep.episode ? String(ep.episode) : ""));
+        tr.append(el("td", "title", ep.title));
+        tr.append(el("td", "num", ep.extension || ""));
+        table.append(tr);
+      }
+      host.append(table);
+    }
+  };
+  await load(false);
+}
+
+// ---------------------------------------------------------- queue
+
+async function renderQueueView() {
+  let data;
+  try {
+    data = await fetchJSON("/api/jobs");
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  const jobs = data.jobs || [];
+  if (jobs.length === 0) {
+    // The empty state is the one place the playful headline is
+    // always shown beside its plain explanation (spec section 14).
+    const msg = renderMessage("queueEmpty", undefined, playfulOn);
+    const block = el("div", "empty-state");
+    if (msg.headline) block.append(el("p", "headline", msg.headline));
+    block.append(el("p", "plain", msg.plain));
+    block.append(el("p", "note", "Downloads are queued from the library once the download engine is running."));
+    viewEl.append(block);
+    return;
+  }
+  const table = el("table", "jobs");
+  const head = el("tr");
+  for (const label of ["Title", "State", "Progress", "Error"]) {
+    head.append(el("th", "", label));
+  }
+  const thead = el("thead");
+  thead.append(head);
+  table.append(thead);
+  for (const job of jobs) {
+    const tr = el("tr");
+    tr.append(el("td", "title", job.title));
+    tr.append(el("td", "state", job.state));
+    let progress = String(job.bytes_done);
+    if (job.bytes_total) progress += " / " + job.bytes_total;
+    tr.append(el("td", "num", progress));
+    tr.append(el("td", "error", job.error || ""));
+    table.append(tr);
+  }
+  viewEl.append(table);
+}
+
+// --------------------------------------------------------- sources
+
+async function renderSourcesView() {
+  let data;
+  try {
+    data = await fetchJSON("/api/sources");
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  const sources = data.sources || [];
+
+  if (sources.length > 0) {
+    const table = el("table", "sources");
+    const head = el("tr");
+    for (const label of ["Name", "Kind", "Expires", "Last refresh", "Result", ""]) {
+      head.append(el("th", "", label));
+    }
+    const thead = el("thead");
+    thead.append(head);
+    table.append(thead);
+    for (const s of sources) {
+      const tr = el("tr");
+      tr.append(el("td", "", s.name));
+      tr.append(el("td", "", s.kind));
+      tr.append(el("td", "num", s.expires_at ? formatDate(s.expires_at) : "—"));
+      tr.append(el("td", "num", s.last_refresh_at ? formatDate(s.last_refresh_at) : "never"));
+      const result = el("td", "result");
+      if (s.refreshing) {
+        result.append(el("span", "", "refreshing…"));
+      } else if (s.last_error) {
+        result.append(el("span", "error", s.last_error));
+      } else if (s.last_refresh_stats) {
+        result.append(el("span", "", formatStats(s.kind, s.last_refresh_stats)));
+      } else {
+        result.append(el("span", "", "—"));
+      }
+      const actions = el("td", "actions");
+      const refreshBtn = button("Refresh", "", () => doRefresh(s));
+      refreshBtn.disabled = !!s.refreshing;
+      const delBtn = button("Delete", "", () => doDelete(s));
+      actions.append(refreshBtn, delBtn);
+      tr.append(result, actions);
+      table.append(tr);
+    }
+    viewEl.append(table);
+  } else {
+    viewEl.append(el("p", "empty", "No sources yet. Add one below."));
+  }
+
+  viewEl.append(buildAddSourceForm());
+}
+
+// formatStats renders the refresh counts of spec section 4.2.
+function formatStats(kind, stats) {
+  const parts = [];
+  if (stats.movies != null) parts.push(stats.movies + " movies");
+  if (stats.series != null) parts.push(stats.series + " series");
+  if (stats.episodes != null) parts.push(stats.episodes + " episodes");
+  if (stats.live_skipped != null) parts.push(stats.live_skipped + " live skipped");
+  if (stats.unrecognized_skipped != null) parts.push(stats.unrecognized_skipped + " unrecognized skipped");
+  if (stats.skipped_movies != null && stats.skipped_movies > 0) parts.push(stats.skipped_movies + " movies skipped");
+  if (stats.skipped_series != null && stats.skipped_series > 0) parts.push(stats.skipped_series + " series skipped");
+  return parts.join(" · ") || "refreshed";
+}
+
+async function doRefresh(s) {
+  try {
+    await fetchJSON("/api/sources/" + s.id + "/refresh", { method: "POST" });
+  } catch (err) {
+    showError(err);
+    return;
+  }
+  // Poll until the refresh finishes, then show the counts.
+  for (let i = 0; i < 300; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const data = await fetchJSON("/api/sources");
+      const now = (data.sources || []).find((x) => x.id === s.id);
+      if (!now || !now.refreshing) {
+        renderSourcesView();
+        return;
+      }
+    } catch {
+      return;
+    }
+  }
+  renderSourcesView();
+}
+
+function doDelete(s) {
+  if (!window.confirm('Delete source "' + s.name + '"? Its unfinished jobs are cancelled and its items are hidden. This cannot be undone.')) {
+    return;
+  }
+  fetchJSON("/api/sources/" + s.id, { method: "DELETE" })
+    .then(renderSourcesView)
+    .catch(showError);
+}
+
+function buildAddSourceForm() {
+  const form = el("details", "add-source");
+  form.append(el("summary", "", "Add a source"));
+  const panel = el("div", "filter-panel");
+
+  const name = el("input");
+  name.placeholder = "Name";
+  const kindSel = el("select");
+  for (const [value, label] of [["xtream", "Xtream Codes"], ["m3u_url", "M3U playlist URL"]]) {
+    const opt = el("option", "", label);
+    opt.value = value;
+    kindSel.append(opt);
+  }
+
+  const xtreamFields = el("div", "row");
+  const baseURL = el("input");
+  baseURL.placeholder = "Server URL";
+  const username = el("input");
+  username.placeholder = "Username";
+  const password = el("input");
+  password.type = "password";
+  password.placeholder = "Password";
+  xtreamFields.append(baseURL, username, password);
+
+  const playlistURL = el("input");
+  playlistURL.placeholder = "Playlist URL";
+  const m3uFields = el("div", "row");
+  m3uFields.append(playlistURL);
+
+  const showFields = () => {
+    xtreamFields.hidden = kindSel.value !== "xtream";
+    m3uFields.hidden = kindSel.value !== "m3u_url";
+  };
+  kindSel.addEventListener("change", showFields);
+  showFields();
+
+  const status = el("p", "test-status");
+  const testBtn = button("Test", "", async () => {
+    status.textContent = "Testing…";
+    try {
+      const body = sourceBody();
+      const out = await fetchJSON("/api/sources/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      let text = "Credentials work. Status: " + (out.status || "?");
+      if (out.max_connections) text += ", max connections: " + out.max_connections;
+      if (out.expires_at) text += ", expires: " + formatDate(out.expires_at);
+      if (out.xtream_suggestion) {
+        text +=
+          ". This playlist looks like an Xtream get.php URL: adding it as Xtream would provide ratings, dates and series structure.";
+      }
+      status.textContent = text;
+      status.className = "test-status ok";
+    } catch (err) {
+      status.textContent = String(err.message || err);
+      status.className = "test-status error";
+    }
+  });
+  const addBtn = button("Add source", "", async () => {
+    try {
+      await fetchJSON("/api/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sourceBody()),
+      });
+      renderSourcesView();
+    } catch (err) {
+      status.textContent = String(err.message || err);
+      status.className = "test-status error";
+    }
+  });
+
+  function sourceBody() {
+    const body = { name: name.value.trim(), kind: kindSel.value };
+    if (kindSel.value === "xtream") {
+      body.base_url = baseURL.value.trim();
+      body.username = username.value.trim();
+      body.password = password.value;
+    } else {
+      body.playlist_url = playlistURL.value.trim();
+    }
+    return body;
+  }
+
+  panel.append(name, kindSel, xtreamFields, m3uFields, testBtn, addBtn, status);
+  form.append(panel);
+  return form;
+}
+
+// -------------------------------------------------------- settings
+
+function renderSettingsView() {
+  const playful = el("label", "setting");
+  const cb = el("input");
+  cb.type = "checkbox";
+  cb.checked = playfulOn;
+  cb.addEventListener("change", () => {
+    playfulOn = cb.checked;
+    localStorage.setItem("vodka.playful", playfulOn ? "1" : "0");
+  });
+  playful.append(cb, document.createTextNode(" Playful messages"));
+  viewEl.append(el("h2", "", "Settings"));
+  viewEl.append(playful);
+  viewEl.append(
+    el("p", "note", "Turn playful messages off to see only the plain explanations. More settings arrive with a later milestone.")
+  );
+}
+
+// Initial render.
+renderView();

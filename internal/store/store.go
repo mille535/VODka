@@ -153,6 +153,30 @@ var migrations = []migration{
 			`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 		},
 	},
+	{
+		// Migration 2: the counts of the last refresh (movies, episodes,
+		// live and unrecognized entries skipped, ...) are stored per
+		// source so the interface can show them after a refresh
+		// (spec section 4.2; PROGRESS.md decisions 22 and 30).
+		version: 2,
+		stmts: []string{
+			`ALTER TABLE sources ADD COLUMN last_refresh_stats TEXT`,
+		},
+	},
+	{
+		// Migration 3: covering indexes for the two query shapes the
+		// library table cannot serve from the section 8 indexes:
+		// LIKE search on search_title (the scan must not touch the
+		// table rows) and the file-type filter with an added-date
+		// sort. Measured on 200,000 movies: search 325 ms -> 28 ms,
+		// extension filter + sort 311 ms -> 24 ms (M4 performance
+		// check).
+		version: 3,
+		stmts: []string{
+			`CREATE INDEX items_search ON items (kind, available, search_title, id)`,
+			`CREATE INDEX items_ext ON items (kind, available, extension, added_at, id)`,
+		},
+	},
 }
 
 // migrate applies every migration with a version higher than the current

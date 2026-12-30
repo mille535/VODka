@@ -4,9 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VODka</title>
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <h1>VODka</h1>
-  <p>The download queue is empty.</p>
+  <header class="topbar">
+    <h1>VODka</h1>
+    <nav id="nav" aria-label="Views">
+      <a href="#/movies" data-view="movies">Movies</a>
+      <a href="#/series" data-view="series">Series</a>
+      <a href="#/queue" data-view="queue">Queue</a>
+      <a href="#/sources" data-view="sources">Sources</a>
+      <a href="#/settings" data-view="settings">Settings</a>
+    </nav>
+  </header>
+  <main id="view"></main>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

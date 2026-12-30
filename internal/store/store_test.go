@@ -21,8 +21,8 @@ func TestOpenCreatesSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v != 1 {
-		t.Errorf("schema version = %d, want 1", v)
+	if v != 3 {
+		t.Errorf("schema version = %d, want 3", v)
 	}
 
 	for _, table := range []string{"sources", "categories", "items", "jobs", "settings"} {
@@ -140,8 +140,8 @@ func TestMigrateIdempotent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v != 1 {
-			t.Errorf("run %d: schema version = %d, want 1", i, v)
+		if v != 3 {
+			t.Errorf("run %d: schema version = %d, want 3", i, v)
 		}
 		db.Close()
 	}

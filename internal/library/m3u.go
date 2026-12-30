@@ -10,6 +10,7 @@ package library
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -96,6 +97,18 @@ func (l *Library) refreshM3U(ctx context.Context, src Source) error {
 		}
 	}
 
+	// The counts of spec section 4.2: what the refresh imported and
+	// what it skipped. Shown by the interface after a refresh.
+	w.stats = map[string]any{
+		"movies":               parser.Stats.Movies,
+		"episodes":             parser.Stats.Episodes,
+		"live_skipped":         parser.Stats.LiveSkipped,
+		"unrecognized_skipped": parser.Stats.UnrecognizedSkipped,
+		"overlong_lines":       parser.Stats.OverlongLines,
+		"invalid_urls":         parser.Stats.InvalidURLs,
+		"stray_urls":           parser.Stats.StrayURLs,
+	}
+
 	stored, seriesRows, err := w.finish()
 	if err != nil {
 		return l.refreshFailed(src.ID, err)
@@ -163,6 +176,7 @@ type m3uWriter struct {
 	series   map[string]int64 // normalized show name -> series item id
 	stored   int              // movies + episodes stored
 	seriesCR int              // series rows created
+	stats    map[string]any   // what the parser saw; written with the refresh
 	unlock   func()           // the write lock, released by finish/abort
 }
 
@@ -336,8 +350,8 @@ func (w *m3uWriter) finish() (int, int, error) {
 			return 0, 0, fmt.Errorf("%w (%d items present)", ErrEmptyRefresh, prior)
 		}
 	}
-	if _, err := w.tx.Exec(`UPDATE sources SET last_refresh_at=?, last_error=NULL WHERE id=?`,
-		time.Now().Unix(), w.source); err != nil {
+	if _, err := w.tx.Exec(`UPDATE sources SET last_refresh_at=?, last_error=NULL, last_refresh_stats=? WHERE id=?`,
+		time.Now().Unix(), string(w.statsJSON()), w.source); err != nil {
 		w.abort()
 		return 0, 0, err
 	}
@@ -350,6 +364,19 @@ func (w *m3uWriter) finish() (int, int, error) {
 	w.unlock = nil
 	unlock()
 	return w.stored, w.seriesCR, nil
+}
+
+// statsJSON serializes what the parser saw. A writer without stats
+// (none in production) records an empty object.
+func (w *m3uWriter) statsJSON() []byte {
+	if w.stats == nil {
+		return []byte("{}")
+	}
+	b, err := json.Marshal(w.stats)
+	if err != nil {
+		return []byte("{}")
+	}
+	return b
 }
 
 func nullIfZero(v int) any {
