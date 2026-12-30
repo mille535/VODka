@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    name: vet and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go vet
+        run: go vet ./...
+      # -short skips the 200,000-item performance test, whose 300 ms
+      # budget is machine-dependent; it is verified locally (see
+      # PROGRESS.md, M4) and can be run with: go test ./internal/server
+      - name: go test
+        run: go test -short ./...
+
+  build:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: ""
+          - goos: windows
+            goarch: amd64
+            suffix: ".exe"
+    env:
+      CGO_ENABLED: 0
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build
+        run: go build -trimpath -ldflags="-s -w" -o vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} ./cmd/vodka
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}

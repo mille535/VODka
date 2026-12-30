@@ -1,0 +1,7 @@
+.git
+*.md
+*.db
+*.db-wal
+*.db-shm
+vodka
+vodka.exe
