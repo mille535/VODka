@@ -319,28 +319,7 @@ func (a *api) listJobs(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, http.StatusInternalServerError, "internal", err)
 		return
 	}
-	out := make([]map[string]any, 0, len(jobs))
-	for _, j := range jobs {
-		m := map[string]any{
-			"id":            j.ID,
-			"item_id":       nilIfZero64(j.ItemID),
-			"source_id":     nilIfZero64(j.SourceID),
-			"title":         j.Title,
-			"state":         j.State,
-			"position":      j.Position,
-			"bytes_done":    j.BytesDone,
-			"size_verified": j.SizeVerified,
-			"attempts":      j.Attempts,
-			"error":         j.Error,
-			"created_at":    j.CreatedAt,
-			"finished_at":   nilIfZero64(j.FinishedAt),
-		}
-		if j.HasTotal {
-			m["bytes_total"] = j.BytesTotal
-		}
-		out = append(out, m)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobsJSON(jobs)})
 }
 
 func itemPathID(r *http.Request) (int64, error) {

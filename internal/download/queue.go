@@ -39,10 +39,11 @@ func (e *Engine) QueueItem(ctx context.Context, itemID int64, downloadAgain bool
 	pathItem := naming.Item{ID: id, Title: title, Show: show, Year: year,
 		Season: season, Episode: episode, Extension: extension}
 	var relativePath string
+	movieTemplate, episodeTemplate := e.templates()
 	if kind == "episode" {
-		relativePath, err = naming.EpisodePath(pathItem)
+		relativePath, err = naming.Render(episodeTemplate, pathItem)
 	} else {
-		relativePath, err = naming.MoviePath(pathItem)
+		relativePath, err = naming.Render(movieTemplate, pathItem)
 	}
 	if err != nil {
 		return 0, err
@@ -94,6 +95,7 @@ func (e *Engine) QueueItem(ctx context.Context, itemID int64, downloadAgain bool
 		return 0, err
 	}
 	e.Wake()
+	e.emitState(jobID, "queued")
 	return jobID, nil
 }
 
@@ -122,6 +124,7 @@ func (e *Engine) Pause(jobID int64) error {
 		active.cancel()
 	}
 	e.Wake()
+	e.emitState(jobID, "paused")
 	return nil
 }
 
@@ -143,6 +146,7 @@ func (e *Engine) ResumeItem(jobID int64) error {
 		return ErrJobNotFound
 	}
 	e.Wake()
+	e.emitState(jobID, "queued")
 	return nil
 }
 
@@ -173,6 +177,7 @@ func (e *Engine) Cancel(jobID int64) error {
 		return err
 	}
 	e.Wake()
+	e.emitState(jobID, "cancelled")
 	return nil
 }
 
@@ -194,6 +199,7 @@ func (e *Engine) Retry(jobID int64) error {
 		return ErrJobNotFound
 	}
 	e.Wake()
+	e.emitState(jobID, "queued")
 	return nil
 }
 
@@ -220,6 +226,7 @@ func (e *Engine) ResumeAll() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.diskFull = false
+	e.diskNeeded = 0
 	unlock := e.db.WriteLock()
 	_, err := e.db.Exec(`UPDATE jobs SET state='queued', next_attempt_at=NULL,
 		error=NULL, finished_at=NULL WHERE state='paused'`)
@@ -235,6 +242,122 @@ func (e *Engine) ResumeAll() error {
 func (e *Engine) ClearCompleted() error {
 	unlock := e.db.WriteLock()
 	_, err := e.db.Exec(`DELETE FROM jobs WHERE state='completed'`)
+	unlock()
+	return err
+}
+
+// templates returns the naming templates saved in Settings, falling
+// back to the section 7 defaults when unset or invalid.
+func (e *Engine) templates() (string, string) {
+	movie, episode := naming.MovieTemplate, naming.EpisodeTemplate
+	var value string
+	if err := e.db.QueryRow(`SELECT value FROM settings WHERE key='movie_template'`).Scan(&value); err == nil && value != "" {
+		if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Year: 2000, Extension: "mkv"}); err == nil {
+			movie = value
+		}
+	}
+	if err := e.db.QueryRow(`SELECT value FROM settings WHERE key='episode_template'`).Scan(&value); err == nil && value != "" {
+		if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Show: "Show", Season: 1, Episode: 2, Extension: "mkv"}); err == nil {
+			episode = value
+		}
+	}
+	return movie, episode
+}
+
+// Move reorders one unfinished job: "top", "up" or "down". Positions
+// of unfinished jobs are renumbered contiguously, so queue order is
+// stable after the move.
+func (e *Engine) Move(jobID int64, where string) error {
+	if where != "top" && where != "up" && where != "down" {
+		return fmt.Errorf("unknown move: %q", where)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var state string
+	if err := e.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, jobID).Scan(&state); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return err
+	}
+	if state != "queued" && state != "downloading" && state != "paused" {
+		return fmt.Errorf("cannot move job in state %s", state)
+	}
+	rows, err := e.db.Query(`SELECT id FROM jobs WHERE state IN ('queued','downloading','paused') ORDER BY position, id`)
+	if err != nil {
+		return err
+	}
+	var order []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		order = append(order, id)
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+	idx := -1
+	for i, id := range order {
+		if id == jobID {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return ErrJobNotFound
+	}
+	switch where {
+	case "top":
+		if idx == 0 {
+			return nil
+		}
+		order = append([]int64{jobID}, append(order[:idx], order[idx+1:]...)...)
+	case "up":
+		if idx == 0 {
+			return nil
+		}
+		order[idx-1], order[idx] = order[idx], order[idx-1]
+	case "down":
+		if idx == len(order)-1 {
+			return nil
+		}
+		order[idx], order[idx+1] = order[idx+1], order[idx]
+	}
+	unlock := e.db.WriteLock()
+	defer unlock()
+	for pos, id := range order {
+		if _, err := e.db.Exec(`UPDATE jobs SET position=? WHERE id=?`, int64(pos+1), id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Remove deletes a job from the list. Unfinished jobs are cancelled
+// first and their .part file is deleted; completed jobs never lose
+// their finished file.
+func (e *Engine) Remove(jobID int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var state, relativePath string
+	if err := e.db.QueryRow(`SELECT state, relative_path FROM jobs WHERE id=?`, jobID).Scan(&state, &relativePath); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return err
+	}
+	if state == "queued" || state == "downloading" || state == "paused" {
+		if active, ok := e.active[jobID]; ok {
+			active.cancel()
+		} else if err := e.removePart(relativePath); err != nil {
+			return err
+		}
+	}
+	unlock := e.db.WriteLock()
+	_, err := e.db.Exec(`DELETE FROM jobs WHERE id=?`, jobID)
 	unlock()
 	return err
 }

@@ -49,6 +49,9 @@ type Options struct {
 	Now             func() time.Time
 	FreeSpace       func(string) (uint64, error)
 	ProgressHandler func(Progress)
+	// EventHandler receives state and disk-full events. It must not
+	// call back into the engine synchronously.
+	EventHandler func(Event)
 }
 
 // Progress is a throttled queue progress snapshot. Remaining is -1 when the
@@ -62,6 +65,17 @@ type Progress struct {
 	Speed      float64
 	Remaining  time.Duration
 	UpdatedAt  time.Time
+}
+
+// Event is a notification for the SSE endpoint (spec section 9,
+// GET /api/events). Kind is "progress", "state" or "disk_full".
+type Event struct {
+	Kind     string
+	JobID    int64
+	State    string
+	Message  string
+	Needed   int64
+	Progress Progress
 }
 
 type activeJob struct {
@@ -83,6 +97,7 @@ type Engine struct {
 	now       func() time.Time
 	freeSpace func(string) (uint64, error)
 	progress  func(Progress)
+	events    func(Event)
 
 	mu           sync.Mutex
 	active       map[int64]activeJob
@@ -91,6 +106,7 @@ type Engine struct {
 	started      bool
 	stopping     bool
 	diskFull     bool
+	diskNeeded   int64
 	wake         chan struct{}
 	workers      sync.WaitGroup
 	closeOnce    sync.Once
@@ -138,12 +154,15 @@ func New(opts Options) (*Engine, error) {
 		db: opts.DB, dir: opts.DownloadDir, red: opts.Redactor, log: opts.Logger,
 		hc: httpcli.New(httpOpts), root: root, globalMax: opts.GlobalMax,
 		delays: append([]time.Duration(nil), opts.RetryDelays...), now: opts.Now,
-		freeSpace: opts.FreeSpace, progress: opts.ProgressHandler,
+		freeSpace: opts.FreeSpace, progress: opts.ProgressHandler, events: opts.EventHandler,
 		active: make(map[int64]activeJob), sourceActive: make(map[int64]int),
 		wake: make(chan struct{}, 1),
 	}
 	if e.progress == nil {
 		e.progress = func(Progress) {}
+	}
+	if e.events == nil {
+		e.events = func(Event) {}
 	}
 	return e, nil
 }
@@ -511,6 +530,11 @@ func (e *Engine) releaseActive(id int64) {
 // The caller holds e.mu.
 func (e *Engine) pauseAllLocked(cause error) {
 	e.diskFull = true
+	var needed int64
+	if _, err := fmt.Sscanf(cause.Error(), "not enough disk space: free up %d bytes to continue", &needed); err != nil {
+		needed = 0
+	}
+	e.diskNeeded = needed
 	message := e.red.Replace(cause.Error())
 	unlock := e.db.WriteLock()
 	_, err := e.db.Exec(`UPDATE jobs SET state='paused', error=?, finished_at=NULL
@@ -521,6 +545,9 @@ func (e *Engine) pauseAllLocked(cause error) {
 	}
 	for _, a := range e.active {
 		a.cancel()
+	}
+	if e.events != nil {
+		e.events(Event{Kind: "disk_full", Message: message, Needed: needed})
 	}
 	e.Wake()
 }
@@ -545,6 +572,30 @@ func (e *Engine) emit(p Progress) {
 	if e.progress != nil {
 		e.progress(p)
 	}
+	if e.events != nil {
+		e.events(Event{Kind: "progress", Progress: p})
+	}
+}
+
+// emitState notifies listeners of a job state change.
+func (e *Engine) emitState(jobID int64, state string) {
+	if e.events != nil {
+		e.events(Event{Kind: "state", JobID: jobID, State: state})
+	}
+}
+
+// DiskFull reports whether the queue is paused for lack of disk space.
+func (e *Engine) DiskFull() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.diskFull
+}
+
+// DiskFullNeeded returns the bytes the message asks the user to free.
+func (e *Engine) DiskFullNeeded() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.diskNeeded
 }
 
 func (e *Engine) ensureDiskSpace(c *candidate) error {

@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"vodka/internal/config"
+	"vodka/internal/download"
 	"vodka/internal/library"
 	"vodka/internal/redact"
 )
@@ -22,6 +24,55 @@ type Server struct {
 	cfg     *config.Config
 	log     *slog.Logger
 	httpSrv *http.Server
+	api     *api
+}
+
+// eventHub fans engine events out to SSE subscribers.
+type eventHub struct {
+	mu   sync.Mutex
+	subs map[chan download.Event]struct{}
+}
+
+func newEventHub() *eventHub { return &eventHub{subs: map[chan download.Event]struct{}{}} }
+
+func (h *eventHub) subscribe() chan download.Event {
+	ch := make(chan download.Event, 16)
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *eventHub) unsubscribe(ch chan download.Event) {
+	h.mu.Lock()
+	delete(h.subs, ch)
+	h.mu.Unlock()
+}
+
+func (h *eventHub) broadcast(e download.Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.subs {
+		select {
+		case ch <- e:
+		default:
+		}
+	}
+}
+
+// SetEngine wires the download engine into the API.
+func (s *Server) SetEngine(e *download.Engine) {
+	if s.api != nil {
+		s.api.eng = e
+	}
+}
+
+// EngineEventHandler returns the handler to pass to download.New.
+func (s *Server) EngineEventHandler() func(download.Event) {
+	if s.api != nil && s.api.hub != nil {
+		return s.api.hub.broadcast
+	}
+	return func(download.Event) {}
 }
 
 // New builds the server. ui serves the embedded interface files. lib
@@ -36,11 +87,12 @@ func New(cfg *config.Config, log *slog.Logger, ui fs.FS, lib *library.Library, r
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 	})
+	var a *api
 	if lib != nil {
 		if red == nil {
 			red = redact.New()
 		}
-		a := &api{lib: lib, red: red, log: log}
+		a = &api{lib: lib, red: red, log: log, hub: newEventHub()}
 		a.register(mux)
 	}
 	if ui != nil {
@@ -51,6 +103,7 @@ func New(cfg *config.Config, log *slog.Logger, ui fs.FS, lib *library.Library, r
 	// requests (spec section 10, code review item 17).
 	handler := accessControl(cfg.Listen, cfg.AllowedHosts)(withCSP(mux))
 	return &Server{
+		api: a,
 		cfg: cfg,
 		log: log,
 		httpSrv: &http.Server{

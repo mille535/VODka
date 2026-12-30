@@ -26,6 +26,8 @@ type Job struct {
 	Error        string
 	CreatedAt    int64
 	FinishedAt   int64 // 0 = not finished
+	RelativePath string
+	NextAttemptAt int64 // 0 = not scheduled
 }
 
 // ListJobs returns all jobs: unfinished ones in queue order, finished
@@ -33,7 +35,8 @@ type Job struct {
 func (l *Library) ListJobs() ([]Job, error) {
 	rows, err := l.db.Query(`SELECT id, COALESCE(item_id,0), COALESCE(source_id,0),
 		title, state, position, bytes_done, bytes_total, size_verified,
-		attempts, COALESCE(error,''), created_at, COALESCE(finished_at,0)
+		attempts, COALESCE(error,''), created_at, COALESCE(finished_at,0),
+		relative_path, COALESCE(next_attempt_at,0)
 		FROM jobs
 		ORDER BY CASE state
 			WHEN 'downloading' THEN 0
@@ -56,7 +59,7 @@ func (l *Library) ListJobs() ([]Job, error) {
 		)
 		if err := rows.Scan(&j.ID, &j.ItemID, &j.SourceID, &j.Title, &j.State,
 			&j.Position, &j.BytesDone, &total, &verif, &j.Attempts, &j.Error,
-			&j.CreatedAt, &j.FinishedAt); err != nil {
+			&j.CreatedAt, &j.FinishedAt, &j.RelativePath, &j.NextAttemptAt); err != nil {
 			return nil, err
 		}
 		j.HasTotal = total != nil

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"vodka/internal/download"
 	"vodka/internal/library"
 	"vodka/internal/redact"
 )
@@ -21,6 +22,8 @@ type api struct {
 	lib *library.Library
 	red *redact.Redactor
 	log *slog.Logger
+	eng *download.Engine
+	hub *eventHub
 }
 
 func (a *api) register(mux *http.ServeMux) {
@@ -31,6 +34,7 @@ func (a *api) register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/sources/{id}", a.deleteSource)
 	mux.HandleFunc("POST /api/sources/{id}/refresh", a.refreshSource)
 	a.registerItems(mux)
+	a.registerJobs(mux)
 }
 
 // sourceJSON is the public shape of a source. It deliberately omits

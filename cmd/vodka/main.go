@@ -66,12 +66,18 @@ func run(args []string) error {
 
 	lib := library.New(db, red, logger)
 
+	srv, err := server.New(cfg, logger, vodka.WebFS, lib, red)
+	if err != nil {
+		return err
+	}
 	engine, err := download.New(download.Options{
 		DB: db, DownloadDir: cfg.DownloadDir, Redactor: red, Logger: logger,
+		EventHandler: srv.EngineEventHandler(),
 	})
 	if err != nil {
 		return err
 	}
+	srv.SetEngine(engine)
 	if err := engine.Start(); err != nil {
 		_ = engine.Close(context.Background())
 		return err
@@ -81,11 +87,6 @@ func run(args []string) error {
 		defer cancel()
 		_ = engine.Close(ctx)
 	}()
-
-	srv, err := server.New(cfg, logger, vodka.WebFS, lib, red)
-	if err != nil {
-		return err
-	}
 
 	errCh := make(chan error, 1)
 	go func() {

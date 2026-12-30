@@ -194,6 +194,25 @@ async function renderItemsView(kind) {
   });
   selectionStatus.append(clearSelBtn);
   toolbar.append(selectionStatus);
+  const queueBtn = button("Queue selected", "queue", async () => {
+    const ids = selection.ids();
+    if (!ids.length) return;
+    try {
+      const data = await fetchJSON("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item_ids: ids, download_again: false }),
+      });
+      const msg = renderMessage("itemsQueued", data.queued, playfulOn);
+      if (msg.headline) viewEl.append(el("p", "headline", msg.headline));
+      viewEl.append(el("p", "plain", msg.plain));
+      selection.clear();
+      updateSelectionStatus(selectionStatus);
+    } catch (err) {
+      showError(err);
+    }
+  });
+  toolbar.append(queueBtn);
 
   viewEl.append(toolbar);
 
@@ -575,9 +594,20 @@ async function renderEpisodesView() {
       ? "Episodes from the cache (24 hours)."
       : "Episodes loaded from the provider.";
     host.append(meta);
-    host.append(
-      button("Reload episodes", "", () => load(true))
-    );
+    host.append(button("Reload episodes", "", () => load(true)));
+    host.append(button("Queue whole series", "", async () => {
+      try {
+        const res = await fetchJSON("/api/jobs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ series_id: seriesId }),
+        });
+        const m = renderMessage("itemsQueued", res.queued, playfulOn);
+        host.append(el("p", "plain", m.plain));
+      } catch (err) {
+        showError(err);
+      }
+    }));
 
     // Group by season.
     const seasons = new Map();
@@ -593,6 +623,18 @@ async function renderEpisodesView() {
     const keys = Array.from(seasons.keys()).sort((a, b) => a - b);
     for (const season of keys) {
       host.append(el("h3", "", season > 0 ? "Season " + season : "Specials"));
+      host.append(button("Queue season", "", async () => {
+        try {
+          const res = await fetchJSON("/api/jobs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ series_id: seriesId, season }),
+          });
+          host.append(el("p", "plain", renderMessage("itemsQueued", res.queued, playfulOn).plain));
+        } catch (err) {
+          showError(err);
+        }
+      }));
       const table = el("table", "episodes-table");
       for (const ep of seasons.get(season)) {
         const tr = el("tr");
@@ -619,35 +661,125 @@ async function renderQueueView() {
   }
   const jobs = data.jobs || [];
   if (jobs.length === 0) {
-    // The empty state is the one place the playful headline is
-    // always shown beside its plain explanation (spec section 14).
     const msg = renderMessage("queueEmpty", undefined, playfulOn);
     const block = el("div", "empty-state");
     if (msg.headline) block.append(el("p", "headline", msg.headline));
     block.append(el("p", "plain", msg.plain));
-    block.append(el("p", "note", "Downloads are queued from the library once the download engine is running."));
     viewEl.append(block);
     return;
   }
+  // Global actions.
+  const bar = el("div", "toolbar");
+  const act = async (action, ids) => {
+    try {
+      await fetchJSON("/api/jobs/actions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, job_ids: ids || [], all: !ids || !ids.length }),
+      });
+      renderQueueView();
+    } catch (err) {
+      showError(err);
+    }
+  };
+  bar.append(button("Pause all", "", () => act("pause_all")), button("Resume all", "", () => act("resume_all")), button("Clear completed", "", () => act("clear_completed")));
+  viewEl.append(bar);
+  const status = el("p", "status");
+  viewEl.append(status);
+
   const table = el("table", "jobs");
   const head = el("tr");
-  for (const label of ["Title", "State", "Progress", "Error"]) {
+  for (const label of ["Title", "State", "Progress", "Speed", "Error", "Actions"]) {
     head.append(el("th", "", label));
   }
   const thead = el("thead");
   thead.append(head);
   table.append(thead);
+  const tbody = el("tbody");
+  const live = new Map(); // job_id -> progress event
   for (const job of jobs) {
     const tr = el("tr");
     tr.append(el("td", "title", job.title));
     tr.append(el("td", "state", job.state));
     let progress = String(job.bytes_done);
     if (job.bytes_total) progress += " / " + job.bytes_total;
-    tr.append(el("td", "num", progress));
-    tr.append(el("td", "error", job.error || ""));
-    table.append(tr);
+    const progressTd = el("td", "num", progress);
+    tr.append(progressTd);
+    const speedTd = el("td", "num", "");
+    tr.append(speedTd);
+    const msgTd = el("td", "msg", "");
+    if (job.state === "paused") {
+      const m = renderMessage("paused", undefined, playfulOn);
+      if (m.headline) msgTd.append(el("span", "headline", m.headline + " · "));
+      msgTd.append(document.createTextNode(m.plain));
+    } else if (job.state === "completed" && job.relative_path) {
+      const m = renderMessage("completed", { path: job.relative_path }, playfulOn);
+      if (m.headline) msgTd.append(el("span", "headline", m.headline + " · "));
+      msgTd.append(document.createTextNode(m.plain));
+    } else if (job.state === "queued" && job.next_attempt_at && job.error) {
+      const m = renderMessage("retry", { retry: job.attempts, error: job.error, delay: "in a moment" }, playfulOn);
+      if (m.headline) msgTd.append(el("span", "headline", m.headline + " · "));
+      msgTd.append(document.createTextNode(m.plain));
+    } else {
+      msgTd.textContent = job.error || "";
+    }
+    tr.append(msgTd);
+    const actions = el("td", "actions");
+    const one = (action, label) => button(label, "", () => act(action, [job.id]));
+    actions.append(
+      one("pause", "Pause"), one("resume", "Resume"), one("cancel", "Cancel"),
+      one("retry", "Retry"), one("remove", "Remove"),
+      one("move_top", "Move to top"), one("move_up", "Move up"), one("move_down", "Move down")
+    );
+    tr.append(actions);
+    tbody.append(tr);
   }
+  table.append(tbody);
   viewEl.append(table);
+
+  // Live updates over SSE; the page recovers by refetching on reconnect.
+  const es = new EventSource("/api/events");
+  es.addEventListener("progress", (ev) => {
+    try {
+      const p = JSON.parse(ev.data);
+      const row = tbody.querySelectorAll("tr")[jobs.findIndex((j) => j.id === p.job_id)];
+      if (!row) return;
+      row.children[2].textContent = String(p.bytes_done) + (p.has_total ? " / " + p.bytes_total : "");
+      row.children[3].textContent = p.speed ? formatSpeed(p.speed) : "";
+    } catch {}
+  });
+  es.addEventListener("state", () => renderQueueView());
+  es.addEventListener("disk_full", (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      const m = renderMessage("diskFull", { size: formatBytes(d.needed) }, playfulOn);
+      status.textContent = "";
+      if (m.headline) status.append(el("span", "headline", m.headline + " · "));
+      status.append(document.createTextNode(m.plain));
+    } catch {}
+  });
+  es.addEventListener("error", () => { /* reconnect is automatic */ });
+  // Close when leaving the queue view; renderView clears viewEl.
+  const observer = new MutationObserver(() => {
+    if (!viewEl.contains(table)) {
+      es.close();
+      observer.disconnect();
+    }
+  });
+  observer.observe(viewEl, { childList: true });
+}
+
+function formatBytes(n) {
+  if (!n) return "some space";
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + " GB";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + " MB";
+  return n + " bytes";
+}
+
+function formatSpeed(bps) {
+  if (bps >= 1e6) return (bps / 1e6).toFixed(1) + " MB/s";
+  if (bps >= 1000) return (bps / 1000).toFixed(1) + " KB/s";
+  return bps + " B/s";
 }
 
 // --------------------------------------------------------- sources
@@ -842,21 +974,84 @@ function buildAddSourceForm() {
 
 // -------------------------------------------------------- settings
 
-function renderSettingsView() {
+async function renderSettingsView() {
+  viewEl.append(el("h2", "", "Settings"));
+  let settings = {};
+  try {
+    settings = (await fetchJSON("/api/settings")).settings || {};
+  } catch {
+    settings = {};
+  }
+  playfulOn = settings.playful_messages !== "false";
+  localStorage.setItem("vodka.playful", playfulOn ? "1" : "0");
   const playful = el("label", "setting");
   const cb = el("input");
   cb.type = "checkbox";
   cb.checked = playfulOn;
-  cb.addEventListener("change", () => {
+  cb.addEventListener("change", async () => {
     playfulOn = cb.checked;
     localStorage.setItem("vodka.playful", playfulOn ? "1" : "0");
+    try {
+      await fetchJSON("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playful_messages: playfulOn ? "true" : "false" }),
+      });
+    } catch (err) {
+      showError(err);
+    }
   });
   playful.append(cb, document.createTextNode(" Playful messages"));
-  viewEl.append(el("h2", "", "Settings"));
   viewEl.append(playful);
-  viewEl.append(
-    el("p", "note", "Turn playful messages off to see only the plain explanations. More settings arrive with a later milestone.")
-  );
+  viewEl.append(el("p", "note", "Turn playful messages off to see only the plain explanations."));
+
+  const saveStatus = el("p", "test-status");
+  for (const [key, label, kind] of [
+    ["movie_template", "Movie file name template", "movie"],
+    ["episode_template", "Episode file name template", "episode"],
+  ]) {
+    const box = el("div", "filter-group");
+    box.append(el("div", "filter-label", label));
+    const input = el("input", "template-input");
+    input.dataset.key = key;
+    input.value = settings[key] || "";
+    const preview = el("p", "preview", "");
+    const previewPath = async () => {
+      try {
+        const data = await fetchJSON("/api/settings/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind, template: input.value }),
+        });
+        preview.textContent = data.path;
+      } catch (err) {
+        preview.textContent = String(err.message || err);
+      }
+    };
+    input.addEventListener("input", previewPath);
+    box.append(input, preview);
+    viewEl.append(box);
+    await previewPath();
+  }
+  const save = button("Save settings", "", async () => {
+    try {
+      const body = {};
+      viewEl.querySelectorAll(".template-input").forEach((inp) => {
+        body[inp.dataset.key] = inp.value;
+      });
+      await fetchJSON("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      saveStatus.textContent = "Saved.";
+      saveStatus.className = "test-status ok";
+    } catch (err) {
+      saveStatus.textContent = String(err.message || err);
+      saveStatus.className = "test-status error";
+    }
+  });
+  viewEl.append(save, saveStatus);
 }
 
 // Initial render.
