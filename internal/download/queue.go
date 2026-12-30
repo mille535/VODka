@@ -1,0 +1,240 @@
+package download
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"vodka/internal/naming"
+)
+
+// QueueItem adds one movie or episode to the persistent queue. Existing
+// unfinished jobs are reported as already queued; a completed item requires
+// the explicit downloadAgain flag.
+func (e *Engine) QueueItem(ctx context.Context, itemID int64, downloadAgain bool) (int64, error) {
+	var (
+		id, sourceID    int64
+		kind, title     string
+		year, season    int
+		episode         int
+		extension, show string
+	)
+	err := e.db.QueryRowContext(ctx, `SELECT i.id, i.source_id, i.kind, i.title,
+		COALESCE(i.year,0), COALESCE(i.season,0), COALESCE(i.episode,0),
+		COALESCE(i.extension,''), COALESCE(parent.title,'')
+		FROM items i JOIN sources s ON s.id=i.source_id
+		LEFT JOIN items parent ON parent.id=i.parent_id WHERE i.id=?`, itemID).
+		Scan(&id, &sourceID, &kind, &title, &year, &season, &episode, &extension, &show)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, errors.New("item not found")
+	}
+	if err != nil {
+		return 0, err
+	}
+	if kind != "movie" && kind != "episode" {
+		return 0, ErrInvalidItem
+	}
+	pathItem := naming.Item{ID: id, Title: title, Show: show, Year: year,
+		Season: season, Episode: episode, Extension: extension}
+	var relativePath string
+	if kind == "episode" {
+		relativePath, err = naming.EpisodePath(pathItem)
+	} else {
+		relativePath, err = naming.MoviePath(pathItem)
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	unlock := e.db.WriteLock()
+	defer unlock()
+	tx, err := e.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var state string
+	err = tx.QueryRow(`SELECT state FROM jobs WHERE item_id=?
+		AND state IN ('queued','downloading','paused')`, itemID).Scan(&state)
+	if err == nil {
+		return 0, ErrAlreadyQueued
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if !downloadAgain {
+		var completed int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE item_id=? AND state='completed'`, itemID).Scan(&completed); err != nil {
+			return 0, err
+		}
+		if completed > 0 {
+			return 0, ErrAlreadyDownloaded
+		}
+	}
+	var position int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(position),0)+1 FROM jobs`).Scan(&position); err != nil {
+		return 0, err
+	}
+	result, err := tx.Exec(`INSERT INTO jobs
+		(item_id,source_id,title,state,position,relative_path,created_at)
+		VALUES (?,?,?,'queued',?,?,?)`, itemID, sourceID, title, position, relativePath, e.now().Unix())
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return 0, ErrAlreadyQueued
+		}
+		return 0, err
+	}
+	jobID, err := result.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	e.Wake()
+	return jobID, nil
+}
+
+// Pause moves a queued or downloading job to paused. Active HTTP requests
+// are cancelled; their .part files are retained for resume.
+func (e *Engine) Pause(jobID int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var state string
+	if err := e.db.QueryRow(`SELECT state FROM jobs WHERE id=?`, jobID).Scan(&state); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return err
+	}
+	if state != "queued" && state != "downloading" {
+		return fmt.Errorf("cannot pause job in state %s", state)
+	}
+	unlock := e.db.WriteLock()
+	_, err := e.db.Exec(`UPDATE jobs SET state='paused', finished_at=NULL WHERE id=?`, jobID)
+	unlock()
+	if err != nil {
+		return err
+	}
+	if active, ok := e.active[jobID]; ok {
+		active.cancel()
+	}
+	e.Wake()
+	return nil
+}
+
+// Resume moves a paused job back to queued.
+func (e *Engine) ResumeItem(jobID int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.diskFull {
+		return fmt.Errorf("%w: resume all after freeing space", ErrDiskFull)
+	}
+	unlock := e.db.WriteLock()
+	res, err := e.db.Exec(`UPDATE jobs SET state='queued', next_attempt_at=NULL,
+		error=NULL, finished_at=NULL WHERE id=? AND state='paused'`, jobID)
+	unlock()
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrJobNotFound
+	}
+	e.Wake()
+	return nil
+}
+
+// Cancel cancels an unfinished job and arranges for its .part file to be
+// deleted after an active transfer has closed the file.
+func (e *Engine) Cancel(jobID int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var state, relativePath string
+	if err := e.db.QueryRow(`SELECT state, relative_path FROM jobs WHERE id=?`, jobID).Scan(&state, &relativePath); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return err
+	}
+	if state != "queued" && state != "downloading" && state != "paused" {
+		return fmt.Errorf("cannot cancel job in state %s", state)
+	}
+	unlock := e.db.WriteLock()
+	_, err := e.db.Exec(`UPDATE jobs SET state='cancelled', finished_at=? WHERE id=?`, e.now().Unix(), jobID)
+	unlock()
+	if err != nil {
+		return err
+	}
+	if active, ok := e.active[jobID]; ok {
+		active.cancel()
+	} else if err := e.removePart(relativePath); err != nil {
+		return err
+	}
+	e.Wake()
+	return nil
+}
+
+// Retry requeues a failed or cancelled job with a fresh retry counter. A
+// partial .part file is retained and resumed when the job starts.
+func (e *Engine) Retry(jobID int64) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	unlock := e.db.WriteLock()
+	res, err := e.db.Exec(`UPDATE jobs SET state='queued', attempts=0, bytes_done=0,
+		bytes_total=NULL, size_verified=0, etag=NULL, last_modified=NULL,
+		next_attempt_at=NULL, error=NULL, finished_at=NULL
+		WHERE id=? AND state IN ('failed','cancelled')`, jobID)
+	unlock()
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrJobNotFound
+	}
+	e.Wake()
+	return nil
+}
+
+// PauseAll pauses every unfinished job without deleting any files.
+func (e *Engine) PauseAll() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	unlock := e.db.WriteLock()
+	_, err := e.db.Exec(`UPDATE jobs SET state='paused', finished_at=NULL
+		WHERE state IN ('queued','downloading')`)
+	unlock()
+	if err != nil {
+		return err
+	}
+	for _, active := range e.active {
+		active.cancel()
+	}
+	e.Wake()
+	return nil
+}
+
+// ResumeAll resumes all paused jobs and clears a disk-full scheduler hold.
+func (e *Engine) ResumeAll() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.diskFull = false
+	unlock := e.db.WriteLock()
+	_, err := e.db.Exec(`UPDATE jobs SET state='queued', next_attempt_at=NULL,
+		error=NULL, finished_at=NULL WHERE state='paused'`)
+	unlock()
+	if err != nil {
+		return err
+	}
+	e.Wake()
+	return nil
+}
+
+// ClearCompleted removes completed queue history without deleting files.
+func (e *Engine) ClearCompleted() error {
+	unlock := e.db.WriteLock()
+	_, err := e.db.Exec(`DELETE FROM jobs WHERE state='completed'`)
+	unlock()
+	return err
+}

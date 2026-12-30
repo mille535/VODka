@@ -6,7 +6,8 @@
 //   - a connect timeout (default 15 s),
 //   - a response-header timeout (default 30 s),
 //   - an idle timeout that aborts when no data arrives (default 60 s),
-//   - an optional maximum response size.
+//   - an optional maximum response size (negative disables the cap for
+//     downloads, whose size is not known in advance).
 //
 // Redirects never carry credentials to another host: the Referer
 // header (which Go fills with the original URL, credentials and all)
@@ -35,7 +36,7 @@ type Options struct {
 	Connect  time.Duration // dial timeout (default 15 s)
 	Headers  time.Duration // response header timeout (default 30 s)
 	NoData   time.Duration // idle timeout between body reads (default 60 s)
-	MaxBytes int64         // maximum response size; 0 means the default (1 GiB)
+	MaxBytes int64         // maximum response size; 0 means the default (1 GiB), negative disables the cap
 }
 
 const (
@@ -56,8 +57,11 @@ func (o Options) withDefaults() Options {
 	if o.NoData <= 0 {
 		o.NoData = defaultNoData
 	}
-	if o.MaxBytes <= 0 {
+	if o.MaxBytes == 0 {
 		o.MaxBytes = defaultMaxBytes
+	}
+	if o.MaxBytes < 0 {
+		o.MaxBytes = 0 // downloads are not subject to the playlist/API cap
 	}
 	return o
 }

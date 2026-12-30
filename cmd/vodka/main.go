@@ -16,6 +16,7 @@ import (
 
 	"vodka"
 	"vodka/internal/config"
+	"vodka/internal/download"
 	"vodka/internal/library"
 	"vodka/internal/redact"
 	"vodka/internal/server"
@@ -65,6 +66,22 @@ func run(args []string) error {
 
 	lib := library.New(db, red, logger)
 
+	engine, err := download.New(download.Options{
+		DB: db, DownloadDir: cfg.DownloadDir, Redactor: red, Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
+	if err := engine.Start(); err != nil {
+		_ = engine.Close(context.Background())
+		return err
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = engine.Close(ctx)
+	}()
+
 	srv, err := server.New(cfg, logger, vodka.WebFS, lib, red)
 	if err != nil {
 		return err
@@ -89,6 +106,9 @@ func run(args []string) error {
 		logger.Info("shutting down", "signal", sig.String())
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		if err := engine.Close(ctx); err != nil {
+			return fmt.Errorf("stop downloads: %w", err)
+		}
 		if err := srv.Shutdown(ctx); err != nil {
 			return fmt.Errorf("graceful shutdown: %w", err)
 		}

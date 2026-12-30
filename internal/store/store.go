@@ -177,6 +177,14 @@ var migrations = []migration{
 			`CREATE INDEX items_ext ON items (kind, available, extension, added_at, id)`,
 		},
 	},
+	{
+		// Migration 4: look up a job quickly by item, including the
+		// partial unique index used to enforce one unfinished job per item.
+		version: 4,
+		stmts: []string{
+			`CREATE INDEX jobs_item ON jobs (item_id)`,
+		},
+	},
 }
 
 // migrate applies every migration with a version higher than the current
