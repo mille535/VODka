@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"vodka/internal/config"
+	"vodka/internal/library"
+	"vodka/internal/redact"
 )
 
 // Server wraps an *http.Server with configuration.
@@ -22,8 +24,10 @@ type Server struct {
 	httpSrv *http.Server
 }
 
-// New builds the server. ui serves the embedded interface files.
-func New(cfg *config.Config, log *slog.Logger, ui fs.FS) (*Server, error) {
+// New builds the server. ui serves the embedded interface files. lib
+// and red may be nil (the API routes are then not registered), which
+// is only useful in tests of the startup behaviour.
+func New(cfg *config.Config, log *slog.Logger, ui fs.FS, lib *library.Library, red *redact.Redactor) (*Server, error) {
 	if err := ValidateListen(cfg.Listen, cfg.Password); err != nil {
 		return nil, err
 	}
@@ -32,6 +36,13 @@ func New(cfg *config.Config, log *slog.Logger, ui fs.FS) (*Server, error) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"status":"ok"}`)
 	})
+	if lib != nil {
+		if red == nil {
+			red = redact.New()
+		}
+		a := &api{lib: lib, red: red, log: log}
+		a.register(mux)
+	}
 	if ui != nil {
 		fileServer := http.FileServerFS(ui)
 		mux.Handle("/", fileServer)

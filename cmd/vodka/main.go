@@ -16,6 +16,7 @@ import (
 
 	"vodka"
 	"vodka/internal/config"
+	"vodka/internal/library"
 	"vodka/internal/redact"
 	"vodka/internal/server"
 	"vodka/internal/store"
@@ -52,7 +53,9 @@ func run(args []string) error {
 	}
 	defer release()
 
-	srv, err := server.New(cfg, logger, vodka.WebFS)
+	lib := library.New(db, red, logger)
+
+	srv, err := server.New(cfg, logger, vodka.WebFS, lib, red)
 	if err != nil {
 		return err
 	}
