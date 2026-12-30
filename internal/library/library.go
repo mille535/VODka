@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"vodka/internal/provider"
+	"vodka/internal/provider/m3u"
 	"vodka/internal/provider/xtream"
 	"vodka/internal/redact"
 	"vodka/internal/store"
@@ -55,6 +57,7 @@ type Source struct {
 	BaseURL                string
 	Username               string
 	Password               string
+	PlaylistURL            string // M3U sources only; never serialized
 	UserAgent              string
 	MaxParallel            int
 	ProviderMaxConnections int
@@ -74,18 +77,20 @@ type AccountInfo struct {
 
 // SourceInput carries the fields used to add or edit a source.
 type SourceInput struct {
-	Name      string
-	Kind      string
-	BaseURL   string
-	Username  string
-	Password  string
-	UserAgent string
+	Name        string
+	Kind        string
+	BaseURL     string
+	Username    string
+	Password    string
+	UserAgent   string
+	PlaylistURL string // m3u_url sources
 }
 
 // ListSources returns all sources ordered by ID.
 func (l *Library) ListSources() ([]Source, error) {
 	rows, err := l.db.Query(`SELECT id, name, kind,
 		COALESCE(base_url,''), COALESCE(username,''), COALESCE(password,''),
+		COALESCE(playlist_url,''),
 		COALESCE(user_agent,''), max_parallel,
 		COALESCE(provider_max_connections,0), COALESCE(expires_at,0),
 		COALESCE(last_refresh_at,0), COALESCE(last_error,'')
@@ -98,8 +103,8 @@ func (l *Library) ListSources() ([]Source, error) {
 	for rows.Next() {
 		var s Source
 		if err := rows.Scan(&s.ID, &s.Name, &s.Kind, &s.BaseURL, &s.Username,
-			&s.Password, &s.UserAgent, &s.MaxParallel, &s.ProviderMaxConnections,
-			&s.ExpiresAt, &s.LastRefreshAt, &s.LastError); err != nil {
+			&s.Password, &s.PlaylistURL, &s.UserAgent, &s.MaxParallel,
+			&s.ProviderMaxConnections, &s.ExpiresAt, &s.LastRefreshAt, &s.LastError); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -112,12 +117,13 @@ func (l *Library) GetSource(id int64) (Source, error) {
 	var s Source
 	err := l.db.QueryRow(`SELECT id, name, kind,
 		COALESCE(base_url,''), COALESCE(username,''), COALESCE(password,''),
+		COALESCE(playlist_url,''),
 		COALESCE(user_agent,''), max_parallel,
 		COALESCE(provider_max_connections,0), COALESCE(expires_at,0),
 		COALESCE(last_refresh_at,0), COALESCE(last_error,'')
 		FROM sources WHERE id=?`, id).
 		Scan(&s.ID, &s.Name, &s.Kind, &s.BaseURL, &s.Username, &s.Password,
-			&s.UserAgent, &s.MaxParallel, &s.ProviderMaxConnections,
+			&s.PlaylistURL, &s.UserAgent, &s.MaxParallel, &s.ProviderMaxConnections,
 			&s.ExpiresAt, &s.LastRefreshAt, &s.LastError)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Source{}, ErrSourceNotFound
@@ -132,42 +138,108 @@ func (l *Library) IsRefreshing(id int64) bool {
 	return l.refreshing[id]
 }
 
-// AddSource validates an Xtream source against the panel and stores it.
-// Credentials are registered with the redactor. On any panel failure
-// nothing is stored.
+// AddSource validates and stores a source. Xtream sources are
+// verified against the panel first; M3U URL sources only need a
+// usable playlist URL (the playlist itself is fetched on refresh).
+// Credentials and playlist URLs are registered with the redactor.
 func (l *Library) AddSource(ctx context.Context, in SourceInput) (Source, AccountInfo, error) {
 	if strings.TrimSpace(in.Name) == "" {
 		return Source{}, AccountInfo{}, errors.New("name must not be empty")
 	}
-	if in.Kind != "xtream" {
-		return Source{}, AccountInfo{}, fmt.Errorf("unsupported source kind %q (M2 supports xtream only)", in.Kind)
+	switch in.Kind {
+	case "xtream":
+		info, err := l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
+		if err != nil {
+			return Source{}, AccountInfo{}, err
+		}
+		res, err := l.db.Exec(`INSERT INTO sources
+			(name, kind, base_url, username, password, user_agent, max_parallel,
+			 provider_max_connections, expires_at)
+			VALUES (?,?,?,?,?,?,1,?,?)`,
+			strings.TrimSpace(in.Name), in.Kind, in.BaseURL, in.Username, in.Password,
+			in.UserAgent, info.MaxConnections, zeroNil(info.ExpiresAt))
+		if err != nil {
+			return Source{}, AccountInfo{}, fmt.Errorf("store source: %w", err)
+		}
+		id, _ := res.LastInsertId()
+		l.red.AddSecret(in.Username)
+		l.red.AddSecret(in.Password)
+		src, err := l.GetSource(id)
+		return src, info, err
+	case "m3u_url":
+		playlist := strings.TrimSpace(in.PlaylistURL)
+		if err := validatePlaylistURL(playlist); err != nil {
+			return Source{}, AccountInfo{}, err
+		}
+		res, err := l.db.Exec(`INSERT INTO sources
+			(name, kind, playlist_url, user_agent, max_parallel)
+			VALUES (?,?,?,?,1)`,
+			strings.TrimSpace(in.Name), in.Kind, playlist, in.UserAgent)
+		if err != nil {
+			return Source{}, AccountInfo{}, fmt.Errorf("store source: %w", err)
+		}
+		id, _ := res.LastInsertId()
+		l.red.AddSecret(playlist)
+		src, err := l.GetSource(id)
+		return src, AccountInfo{}, err
+	default:
+		return Source{}, AccountInfo{}, fmt.Errorf("unsupported source kind %q", in.Kind)
 	}
-	info, err := l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
-	if err != nil {
-		return Source{}, AccountInfo{}, err
-	}
-	res, err := l.db.Exec(`INSERT INTO sources
-		(name, kind, base_url, username, password, user_agent, max_parallel,
-		 provider_max_connections, expires_at)
-		VALUES (?,?,?,?,?,?,1,?,?)`,
-		strings.TrimSpace(in.Name), in.Kind, in.BaseURL, in.Username, in.Password,
-		in.UserAgent, info.MaxConnections, zeroNil(info.ExpiresAt))
-	if err != nil {
-		return Source{}, AccountInfo{}, fmt.Errorf("store source: %w", err)
-	}
-	id, _ := res.LastInsertId()
-	l.red.AddSecret(in.Username)
-	l.red.AddSecret(in.Password)
-	src, err := l.GetSource(id)
-	return src, info, err
 }
 
-// TestSource checks Xtream credentials without saving anything.
-func (l *Library) TestSource(ctx context.Context, in SourceInput) (AccountInfo, error) {
-	if in.Kind != "" && in.Kind != "xtream" {
-		return AccountInfo{}, fmt.Errorf("unsupported source kind %q", in.Kind)
+// validatePlaylistURL checks that a playlist URL is usable.
+func validatePlaylistURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("playlist_url is required for M3U sources")
 	}
-	return l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("invalid playlist URL: %w", err)
+	}
+	switch u.Scheme {
+	case "http", "https":
+	default:
+		return fmt.Errorf("invalid playlist URL %q: scheme must be http or https", raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("invalid playlist URL %q: no host", raw)
+	}
+	return nil
+}
+
+// TestResult is what a source test reports. SuggestXtream is set when
+// an M3U playlist URL turned out to be an Xtream get.php URL whose
+// credentials work; the user can then add the source as Xtream
+// instead, because it provides ratings, dates and series structure
+// that M3U lacks (spec section 4.2).
+type TestResult struct {
+	Account          AccountInfo
+	SuggestXtream    bool
+	SuggestedBaseURL string
+}
+
+// TestSource checks a source without saving anything. Xtream sources
+// are authenticated against the panel; M3U playlist URLs that look
+// like get.php are tested the same way and reported as a suggestion.
+func (l *Library) TestSource(ctx context.Context, in SourceInput) (TestResult, error) {
+	if in.Kind != "" && in.Kind != "xtream" && in.Kind != "m3u_url" && in.Kind != "m3u_file" {
+		return TestResult{}, fmt.Errorf("unsupported source kind %q", in.Kind)
+	}
+	if in.PlaylistURL != "" || in.Kind == "m3u_url" || in.Kind == "m3u_file" {
+		base, user, pass, ok := m3u.GetPhPCredentials(in.PlaylistURL)
+		if !ok {
+			// A plain playlist URL: nothing to suggest. The playlist
+			// itself is first fetched on refresh.
+			return TestResult{}, nil
+		}
+		acct, err := l.testXtream(ctx, base, user, pass, in.UserAgent)
+		if err != nil {
+			return TestResult{}, err
+		}
+		return TestResult{Account: acct, SuggestXtream: true, SuggestedBaseURL: base}, nil
+	}
+	acct, err := l.testXtream(ctx, in.BaseURL, in.Username, in.Password, in.UserAgent)
+	return TestResult{Account: acct}, err
 }
 
 func (l *Library) testXtream(ctx context.Context, baseURL, username, password, userAgent string) (AccountInfo, error) {
@@ -241,7 +313,7 @@ func (l *Library) UpdateSource(ctx context.Context, id int64, in UpdateInput) (S
 	if in.UserAgent != nil {
 		userAgent = *in.UserAgent
 	}
-	if credentialsChanged {
+	if credentialsChanged && src.Kind == "xtream" {
 		if _, err := l.testXtream(ctx, baseURL, username, password, userAgent); err != nil {
 			return Source{}, err
 		}
@@ -315,9 +387,12 @@ func (l *Library) Refresh(ctx context.Context, id int64) error {
 	// credentials are known before any error can be stored or logged.
 	l.red.AddSecret(src.Username)
 	l.red.AddSecret(src.Password)
+	l.red.AddSecret(src.PlaylistURL)
 	switch src.Kind {
 	case "xtream":
 		return l.refreshXtream(ctx, src)
+	case "m3u_url":
+		return l.refreshM3U(ctx, src)
 	default:
 		err := fmt.Errorf("unsupported source kind %q", src.Kind)
 		l.setRefreshError(id, err)

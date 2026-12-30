@@ -82,12 +82,13 @@ func (a *api) listSources(w http.ResponseWriter, r *http.Request) {
 }
 
 type addSourceRequest struct {
-	Name      string `json:"name"`
-	Kind      string `json:"kind"`
-	BaseURL   string `json:"base_url"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	UserAgent string `json:"user_agent"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	BaseURL     string `json:"base_url"`
+	Username    string `json:"username"`
+	Password    string `json:"password"`
+	UserAgent   string `json:"user_agent"`
+	PlaylistURL string `json:"playlist_url"`
 }
 
 func (a *api) addSource(w http.ResponseWriter, r *http.Request) {
@@ -97,12 +98,13 @@ func (a *api) addSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src, info, err := a.lib.AddSource(r.Context(), library.SourceInput{
-		Name:      req.Name,
-		Kind:      req.Kind,
-		BaseURL:   req.BaseURL,
-		Username:  req.Username,
-		Password:  req.Password,
-		UserAgent: req.UserAgent,
+		Name:        req.Name,
+		Kind:        req.Kind,
+		BaseURL:     req.BaseURL,
+		Username:    req.Username,
+		Password:    req.Password,
+		UserAgent:   req.UserAgent,
+		PlaylistURL: req.PlaylistURL,
 	})
 	if err != nil {
 		a.failSourceError(w, err)
@@ -121,17 +123,28 @@ func (a *api) testSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, err := a.lib.TestSource(r.Context(), library.SourceInput{
-		Kind:      req.Kind,
-		BaseURL:   req.BaseURL,
-		Username:  req.Username,
-		Password:  req.Password,
-		UserAgent: req.UserAgent,
+		Kind:        req.Kind,
+		BaseURL:     req.BaseURL,
+		Username:    req.Username,
+		Password:    req.Password,
+		UserAgent:   req.UserAgent,
+		PlaylistURL: req.PlaylistURL,
 	})
 	if err != nil {
 		a.failSourceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, accountJSON(info))
+	out := accountJSON(info.Account)
+	// An M3U playlist URL that turns out to be a working Xtream
+	// get.php URL is reported as a suggestion (spec section 4.2); the
+	// credentials themselves are never sent back.
+	if req.PlaylistURL != "" || req.Kind == "m3u_url" || req.Kind == "m3u_file" {
+		out["xtream_suggestion"] = info.SuggestXtream
+		if info.SuggestXtream {
+			out["suggested_base_url"] = info.SuggestedBaseURL
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *api) updateSource(w http.ResponseWriter, r *http.Request) {
