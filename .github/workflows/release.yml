@@ -40,6 +40,9 @@ jobs:
           - goos: linux
             goarch: amd64
             suffix: ""
+          - goos: linux
+            goarch: arm64
+            suffix: ""
           - goos: windows
             goarch: amd64
             suffix: ".exe"
@@ -80,6 +83,7 @@ jobs:
             --generate-notes \
             --title "VODka ${{ github.ref_name }}" \
             vodka-linux-amd64 vodka-linux-amd64.sha256 \
+            vodka-linux-arm64 vodka-linux-arm64.sha256 \
             vodka-windows-amd64.exe vodka-windows-amd64.exe.sha256
 
   container:
@@ -107,6 +111,7 @@ jobs:
         with:
           context: .
           file: ./Containerfile
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
