@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -80,6 +82,10 @@ func (a *api) queueJobs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case req.Filter != nil:
+		if req.ExpectedCount == nil {
+			a.fail(w, http.StatusBadRequest, "bad_request", errors.New("filter queueing requires expected_count"))
+			return
+		}
 		q, err := filterQuery(req.Filter)
 		if err != nil {
 			a.fail(w, http.StatusBadRequest, "bad_request", err)
@@ -303,11 +309,19 @@ func (a *api) patchSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case library.SettingMovieTemplate:
+			if err := naming.ValidateTemplate(value); err != nil {
+				a.fail(w, http.StatusBadRequest, "bad_request", err)
+				return
+			}
 			if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Year: 2000, Extension: "mkv"}); err != nil {
 				a.fail(w, http.StatusBadRequest, "bad_request", err)
 				return
 			}
 		case library.SettingEpisodeTemplate:
+			if err := naming.ValidateTemplate(value); err != nil {
+				a.fail(w, http.StatusBadRequest, "bad_request", err)
+				return
+			}
 			if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Show: "Show", Season: 1, Episode: 2, Extension: "mkv"}); err != nil {
 				a.fail(w, http.StatusBadRequest, "bad_request", err)
 				return
@@ -319,8 +333,12 @@ func (a *api) patchSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case library.SettingDownloadDir:
-			if strings.TrimSpace(value) == "" {
-				a.fail(w, http.StatusBadRequest, "bad_request", errors.New("download_dir must not be empty"))
+			if strings.TrimSpace(value) == "" || !filepath.IsAbs(value) {
+				a.fail(w, http.StatusBadRequest, "bad_request", errors.New("download_dir must be an absolute path"))
+				return
+			}
+			if h, _, err := net.SplitHostPort(a.listen); err == nil && !isLoopback(h) {
+				a.fail(w, http.StatusBadRequest, "bad_request", errors.New("download_dir can only be changed through the API on a loopback address; set VODKA_DOWNLOAD_DIR instead"))
 				return
 			}
 		default:
@@ -358,6 +376,10 @@ func (a *api) previewSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	var path string
 	var err error
+	if err := naming.ValidateTemplate(req.Template); err != nil {
+		a.fail(w, http.StatusBadRequest, "bad_request", err)
+		return
+	}
 	switch req.Kind {
 	case "movie":
 		path, err = naming.Render(req.Template, naming.Item{ID: 1, Title: "Example Film", Year: 2021, Extension: "mkv"})

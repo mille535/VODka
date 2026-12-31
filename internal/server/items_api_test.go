@@ -40,7 +40,9 @@ func seedItem(t *testing.T, e *apiEnv, id int64, sourceID int64, kind, key, titl
 
 func get(t *testing.T, e *apiEnv, path string) (int, map[string]any, string) {
 	t.Helper()
-	resp, err := e.http.Client().Get(e.http.URL + path)
+	req, _ := http.NewRequest("GET", e.http.URL+path, nil)
+	req.Header.Set("X-VODka", "1")
+	resp, err := e.http.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

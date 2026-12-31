@@ -33,6 +33,13 @@ func Open(dataDir string) (*DB, error) {
 		return nil, fmt.Errorf("create data directory: %w", err)
 	}
 	path := filepath.Join(dataDir, "vodka.db")
+	// F35: create the database file 0600 before SQLite opens it, so the
+	// WAL file inherits restrictive permissions.
+	if runtime.GOOS != "windows" {
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+			f.Close()
+		}
+	}
 	// The pragmas go into the DSN so every pooled connection gets
 	// them, not just the first one (WAL, foreign keys on, 5-second
 	// busy timeout, spec section 8). Running them as separate
@@ -50,11 +57,16 @@ func Open(dataDir string) (*DB, error) {
 		return nil, err
 	}
 	if runtime.GOOS != "windows" {
-		// Credentials are stored unencrypted; keep the file owner-only.
-		// (The file exists now: the migration above opened a connection.)
-		if err := os.Chmod(path, 0o600); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("set database file mode: %w", err)
+		// Credentials are stored unencrypted; keep file and WAL owner-only.
+		for _, name := range []string{path, path + "-wal", path + "-shm"} {
+			if err := os.Chmod(name, 0o600); err != nil && !os.IsNotExist(err) {
+				db.Close()
+				return nil, fmt.Errorf("set database file mode: %w", err)
+			}
+		}
+		// Warn if the data folder is open to others.
+		if fi, err := os.Stat(dataDir); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			fmt.Fprintf(os.Stderr, "warning: data folder %s is accessible to other users (mode %o)\n", dataDir, fi.Mode().Perm())
 		}
 	}
 	return d, nil

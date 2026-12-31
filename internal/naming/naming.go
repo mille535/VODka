@@ -66,7 +66,7 @@ func SanitizeComponent(value string, id int64) string {
 		space = false
 		b.WriteRune(r)
 	}
-	s := strings.Trim(b.String(), " .\t\n\r")
+	s := strings.Trim(strings.ReplaceAll(b.String(), " .", "."), " .\t\n\r")
 	if s == "" {
 		s = fmt.Sprintf("Untitled %d", id)
 	}
@@ -122,6 +122,9 @@ func reserved(s string) bool {
 	if i := strings.IndexByte(base, '.'); i >= 0 {
 		base = base[:i]
 	}
+	base = strings.Trim(base, " .")
+	// Superscript digits count as digits for reserved names (F39).
+	base = strings.NewReplacer("¹", "1", "²", "2", "³", "3").Replace(base)
 	upper := strings.ToUpper(base)
 	if upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" {
 		return true
@@ -132,6 +135,16 @@ func reserved(s string) bool {
 		}
 	}
 	return false
+}
+
+// ValidateTemplate reports whether a template ends in .{ext} (F32), so a
+// fixed file name without placeholders cannot be used to write elsewhere.
+func ValidateTemplate(template string) error {
+	parts := strings.Split(template, "/")
+	if len(parts) == 0 || !strings.HasSuffix(parts[len(parts)-1], ".{ext}") {
+		return fmt.Errorf("template must end in .{ext}")
+	}
+	return nil
 }
 
 // Render expands a template one component at a time. Consequently a slash in

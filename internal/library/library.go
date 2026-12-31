@@ -78,7 +78,68 @@ func New(db *store.DB, red *redact.Redactor, log *slog.Logger) *Library {
 		deleting: map[int64]bool{},
 	}
 	l.backfillCountries()
+	l.registerAllSources()
 	return l
+}
+
+// registerSourceSecrets registers everything secret about a source
+// (F30): username, password, playlist URL and get.php credentials.
+func (l *Library) registerSourceSecrets(username, password, playlistURL string) {
+	l.red.AddSecret(username)
+	l.red.AddSecret(password)
+	l.red.AddSecret(playlistURL)
+	if _, user, pass, ok := m3u.GetPhPCredentials(playlistURL); ok {
+		l.red.AddSecret(user)
+		l.red.AddSecret(pass)
+	}
+}
+
+// registerAllSources registers secrets for every stored source and
+// cleans stored errors that were written before registration (F30).
+func (l *Library) registerAllSources() {
+	rows, err := l.db.Query(`SELECT username, password, playlist_url FROM sources`)
+	if err != nil {
+		return
+	}
+	var secrets [][3]string
+	for rows.Next() {
+		var u, pw, pl sql.NullString
+		if rows.Scan(&u, &pw, &pl) == nil {
+			secrets = append(secrets, [3]string{u.String, pw.String, pl.String})
+		}
+	}
+	rows.Close()
+	for _, sec := range secrets {
+		l.registerSourceSecrets(sec[0], sec[1], sec[2])
+	}
+	// Clean stored errors now that secrets are known.
+	clean := func(table, col string) {
+		rows, err := l.db.Query(`SELECT id, ` + col + ` FROM ` + table + ` WHERE ` + col + ` IS NOT NULL AND ` + col + ` <> ''`)
+		if err != nil {
+			return
+		}
+		type row struct {
+			id int64
+			v  string
+		}
+		var list []row
+		for rows.Next() {
+			var r row
+			if rows.Scan(&r.id, &r.v) == nil {
+				list = append(list, r)
+			}
+		}
+		rows.Close()
+		unlock := l.db.WriteLock()
+		defer unlock()
+		for _, r := range list {
+			if cleaned := l.red.Replace(r.v); cleaned != r.v {
+				_, _ = l.db.Exec(`UPDATE `+table+` SET `+col+`= ? WHERE id=?`, cleaned, r.id)
+			}
+		}
+	}
+	clean("sources", "last_error")
+	clean("jobs", "error")
 }
 
 // SetFetchTimeouts overrides the timeouts used for refresh fetches:
@@ -432,9 +493,19 @@ func (l *Library) UpdateSource(ctx context.Context, id int64, in UpdateInput) (S
 		}
 		playlistURL = playlist
 	}
+	// F29: changing scheme/host/port requires the password in the
+	// same request, before any network call with saved credentials.
+	if in.BaseURL != nil && src.Kind == "xtream" {
+		if oldNorm, err := xtream.NormalizeBase(src.BaseURL); err == nil {
+			if !sameOrigin(oldNorm, baseURL) && (in.Password == nil || *in.Password == "") {
+				return Source{}, errors.New("changing the server address requires the password in the same request")
+			}
+		}
+	}
 	providerMax := src.ProviderMaxConnections
 	expiresAt := src.ExpiresAt
 	if credentialsChanged && src.Kind == "xtream" {
+		l.registerSourceSecrets(username, password, playlistURL)
 		info, err := l.testXtream(ctx, baseURL, username, password, userAgent)
 		if err != nil {
 			return Source{}, err
@@ -577,17 +648,7 @@ func (l *Library) refresh(ctx context.Context, id int64) error {
 	}
 	// After a restart the redactor is empty; make sure this source's
 	// credentials are known before any error can be stored or logged.
-	l.red.AddSecret(src.Username)
-	l.red.AddSecret(src.Password)
-	l.red.AddSecret(src.PlaylistURL)
-	// A get.php playlist URL carries the credentials in its query. Go
-	// may rewrite the URL (upper-case scheme, escapes), so the exact
-	// playlist URL does not always match an error; register the
-	// credentials too (code review item 2).
-	if _, user, pass, ok := m3u.GetPhPCredentials(src.PlaylistURL); ok {
-		l.red.AddSecret(user)
-		l.red.AddSecret(pass)
-	}
+	l.registerSourceSecrets(src.Username, src.Password, src.PlaylistURL)
 	switch src.Kind {
 	case "xtream":
 		return l.refreshXtream(ctx, src)
@@ -809,4 +870,14 @@ func unwrapURLError(err error) error {
 		return ue.Err
 	}
 	return err
+}
+
+// sameOrigin reports whether two base URLs have the same scheme and host (incl. port).
+func sameOrigin(a, b string) bool {
+	ua, err1 := url.Parse(a)
+	ub, err2 := url.Parse(b)
+	if err1 != nil || err2 != nil {
+		return a == b
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }

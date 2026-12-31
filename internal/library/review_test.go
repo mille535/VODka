@@ -399,7 +399,7 @@ func TestAccountLimitsFollowThePanel(t *testing.T) {
 	t.Cleanup(srvB.Close)
 	five := 5
 	updated, err := e.lib.UpdateSource(context.Background(), src.ID, library.UpdateInput{
-		BaseURL: &srvB.URL, MaxParallel: &five,
+		BaseURL: &srvB.URL, MaxParallel: &five, Password: &panelB.Password,
 	})
 	if err != nil {
 		t.Fatal(err)

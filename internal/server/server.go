@@ -105,7 +105,7 @@ func New(cfg *config.Config, log *slog.Logger, ui fs.FS, lib *library.Library, r
 		if red == nil {
 			red = redact.New()
 		}
-		a = &api{lib: lib, red: red, log: log, hub: newEventHub()}
+		a = &api{lib: lib, red: red, log: log, hub: newEventHub(), listen: cfg.Listen}
 		a.register(mux)
 	}
 	if ui != nil {
@@ -188,17 +188,27 @@ func accessControl(listen string, allowedHosts []string) func(http.Handler) http
 				w.WriteHeader(http.StatusForbidden)
 				fmt.Fprintf(w, `{"error":{"code":%q,"message":%q}}`, code, msg)
 			}
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			if !hostOK(r.Host) {
 				deny("forbidden_host", "the Host header is not allowed")
 				return
 			}
+			if strings.HasPrefix(r.URL.Path, "/api") && strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				deny("forbidden_fetch_site", "cross-site API requests are not allowed")
+				return
+			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 				if origin := r.Header.Get("Origin"); origin != "" {
-					u, err := parseOriginHost(origin)
-					if err != nil || !hostOK(u) {
+					if !originOK(origin, r.Host, allowed) {
 						deny("forbidden_origin", "the Origin header is not allowed")
 						return
 					}
+				}
+				if (r.ContentLength > 0 || r.ContentLength == -1) && !isJSONContentType(r.Header.Get("Content-Type")) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnsupportedMediaType)
+					fmt.Fprint(w, `{"error":{"code":"unsupported_media_type","message":"Content-Type must be application/json"}}`)
+					return
 				}
 			}
 			next.ServeHTTP(w, r)
@@ -207,6 +217,33 @@ func accessControl(listen string, allowedHosts []string) func(http.Handler) http
 }
 
 // parseOriginHost extracts the host:port of an Origin header value.
+func originOK(origin, requestHost string, allowed map[string]bool) bool {
+	u, err := parseOriginHost(origin)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u, requestHost) {
+		return true
+	}
+	host := u
+	if h, _, err := net.SplitHostPort(u); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	return allowed[host] || allowed[strings.ToLower(u)]
+}
+
+func isJSONContentType(ct string) bool {
+	ct = strings.TrimSpace(strings.ToLower(ct))
+	if ct == "" {
+		return false
+	}
+	if i := strings.Index(ct, ";"); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return ct == "application/json"
+}
+
 func parseOriginHost(origin string) (string, error) {
 	// Origin is a scheme "://" host example: no path.
 	i := strings.Index(origin, "://")
@@ -236,7 +273,7 @@ func (s *Server) Shutdown(ctx context.Context) error { return s.httpSrv.Shutdown
 // application's own files.
 func withCSP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
 		next.ServeHTTP(w, r)
 	})
 }

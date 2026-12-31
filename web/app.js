@@ -588,7 +588,9 @@ async function renderEpisodesView() {
     host.append(el("p", "loading", "Loading episodes…"));
     let data;
     try {
-      data = await fetchJSON("/api/items/" + seriesId + "/episodes" + (reload ? "?reload=1" : ""));
+      data = await fetchJSON("/api/items/" + seriesId + "/episodes" + (reload ? "?reload=1" : ""), {
+        headers: { "X-VODka": "1" },
+      });
     } catch (err) {
       host.textContent = "";
       host.append(el("p", "error", String(err.message || err)));

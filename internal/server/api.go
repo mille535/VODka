@@ -19,11 +19,12 @@ import (
 )
 
 type api struct {
-	lib *library.Library
-	red *redact.Redactor
-	log *slog.Logger
-	eng *download.Engine
-	hub *eventHub
+	lib    *library.Library
+	red    *redact.Redactor
+	log    *slog.Logger
+	eng    *download.Engine
+	hub    *eventHub
+	listen string
 }
 
 func (a *api) register(mux *http.ServeMux) {

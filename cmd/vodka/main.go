@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -97,6 +98,12 @@ func run(args []string) error {
 	}()
 
 	errCh := make(chan error, 1)
+	if h, _, err := net.SplitHostPort(cfg.Listen); err == nil {
+		ip := net.ParseIP(strings.Trim(h, "[]"))
+		if ip == nil || !ip.IsLoopback() {
+			logger.Warn("listening on a non-loopback address: the password is never asked for and protects nothing; whoever reaches the port has full control", "addr", cfg.Listen)
+		}
+	}
 	go func() {
 		logger.Info("listening", "addr", cfg.Listen, "data_dir", cfg.DataDir)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

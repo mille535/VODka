@@ -232,6 +232,10 @@ func parseItemQuery(r *http.Request) (*library.ItemQuery, error) {
 // loaded from the panel on demand and cached for 24 hours; reload=1
 // skips the cache (spec section 4.1).
 func (a *api) itemEpisodes(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-VODka") != "1" {
+		a.fail(w, http.StatusForbidden, "missing_client_header", errors.New("episodes require the X-VODka header"))
+		return
+	}
 	id, err := itemPathID(r)
 	if err != nil {
 		a.fail(w, http.StatusBadRequest, "bad_request", err)
@@ -239,7 +243,7 @@ func (a *api) itemEpisodes(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := a.lib.Episodes(r.Context(), id, r.URL.Query().Get("reload") == "1")
 	if err != nil {
-		a.failItemError(w, err)
+		a.failItemError(w, r, err)
 		return
 	}
 	eps := make([]map[string]any, 0, len(res.Episodes))
@@ -279,7 +283,7 @@ func (a *api) itemPoster(w http.ResponseWriter, r *http.Request) {
 	}
 	ct, body, err := a.lib.Poster(r.Context(), id)
 	if err != nil {
-		a.failItemError(w, err)
+		a.failItemError(w, r, err)
 		return
 	}
 	defer body.Close()
@@ -291,19 +295,28 @@ func (a *api) itemPoster(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *api) failItemError(w http.ResponseWriter, err error) {
+func (a *api) failItemError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, library.ErrPosterBadURL):
+		a.fail(w, http.StatusBadRequest, "poster_error", errors.New("the poster URL is invalid"))
+	case errors.Is(err, library.ErrPosterBadType), errors.Is(err, library.ErrPosterTooLarge):
+		a.fail(w, http.StatusBadGateway, "poster_error", err)
 	case errors.Is(err, library.ErrItemNotFound):
 		a.fail(w, http.StatusNotFound, "not_found", err)
 	case errors.Is(err, library.ErrNoPoster):
 		a.fail(w, http.StatusNotFound, "no_poster", err)
 	case errors.Is(err, library.ErrNotSeries):
 		a.fail(w, http.StatusConflict, "not_a_series", err)
-	case errors.Is(err, library.ErrPosterBadType), errors.Is(err, library.ErrPosterTooLarge):
-		a.fail(w, http.StatusBadGateway, "poster_error", err)
 	default:
-		a.fail(w, http.StatusBadRequest, "item_error", err)
+		// F38: never expose the provider address to the browser.
+		a.log.Error("poster failed", "item_id", itemIDOf(r), "error", a.red.Replace(err.Error()))
+		a.fail(w, http.StatusBadGateway, "poster_error", errors.New("the poster could not be loaded"))
 	}
+}
+
+func itemIDOf(r *http.Request) int64 {
+	n, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return n
 }
 
 // listCategories returns the categories with their item counts

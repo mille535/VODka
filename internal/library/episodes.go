@@ -58,6 +58,8 @@ func (l *Library) Episodes(ctx context.Context, itemID int64, reload bool) (*Epi
 	if err != nil {
 		return nil, err
 	}
+	// F30: register this source's secrets before any panel error can leak them.
+	l.registerSourceSecrets(src.Username, src.Password, src.PlaylistURL)
 
 	fresh := series.LoadedAt > 0 &&
 		series.LoadedAt >= nowUnix().Unix()-episodeCacheTTL

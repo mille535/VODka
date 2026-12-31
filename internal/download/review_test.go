@@ -582,3 +582,57 @@ func TestF13BadPathRetriesOnlyThatJob(t *testing.T) {
 		t.Fatalf("bad-path job recorded no error")
 	}
 }
+
+// F33: credentials in a redirected M3U stream link must not reach jobs.error.
+func TestF33RedirectCredentialsRedacted(t *testing.T) {
+	var srv *httptest.Server
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Redirect to a closed port, keeping the credential path.
+		http.Redirect(w, r, "http://127.0.0.1:1/movie/alice/s3cret/1.mkv?token=x", http.StatusFound)
+	})
+	srv = httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	db, err := store.Open(filepath.Join(t.TempDir(), "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	res, _ := db.Exec(`INSERT INTO sources (name,kind,playlist_url) VALUES ('fake','m3u_url','http://fake.example/list.m3u')`)
+	sourceID, _ := res.LastInsertId()
+	streamURL := srv.URL + "/movie/alice/s3cret/1.mkv"
+	_, err = db.Exec(`INSERT INTO items (id,source_id,kind,external_key,title,search_title,sort_title,extension,stream_url)
+		VALUES (1,?,'movie','1.mkv','Movie','movie','movie','mkv',?)`, sourceID, streamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(Options{DB: db, DownloadDir: filepath.Join(t.TempDir(), "downloads"),
+		Redactor: redact.New(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		HTTP: httpcli.Options{NoData: 100 * time.Millisecond}, RetryDelays: []time.Duration{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = engine.Close(ctx)
+	})
+	jobID, err := engine.QueueItem(context.Background(), 1, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := engine.WaitIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var jobErr string
+	if err := db.QueryRow(`SELECT COALESCE(error,'') FROM jobs WHERE id=?`, jobID).Scan(&jobErr); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(jobErr, "alice") || strings.Contains(jobErr, "s3cret") {
+		t.Fatalf("jobs.error leaks credentials: %q", jobErr)
+	}
+}

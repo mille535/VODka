@@ -162,8 +162,9 @@ delete it when you are done with a subscription.
 
 The `Containerfile` produces a small non-root image. It listens on
 `0.0.0.0:8787` *inside* the container, so it requires an access password
-and will refuse to start without one — the password is your container
-boundary.
+and will refuse to start without one. **The password is never asked
+for and protects nothing**: whoever can reach the port has full
+control. Publish the port only on `127.0.0.1` (see below).
 
 ```sh
 podman build -t vodka .
@@ -172,7 +173,7 @@ podman volume create vodka-data
 podman volume create vodka-downloads
 
 podman run -d --name vodka \
-  -p 8787:8787 \
+  -p 127.0.0.1:8787:8787 \
   -e VODKA_PASSWORD_FILE=/run/secrets/vodka_password \
   -v vodka-data:/data \
   -v vodka-downloads:/downloads \
@@ -195,7 +196,7 @@ mkdir -p ~/vodka-secret
 printf '%s' 'your-password' > ~/vodka-secret/vodka_password
 chmod 600 ~/vodka-secret/vodka_password
 
-podman run -d --name vodka -p 8787:8787 \
+podman run -d --name vodka -p 127.0.0.1:8787:8787 \
   -v ~/vodka-secret:/run/secrets:ro,Z \
   -e VODKA_PASSWORD_FILE=/run/secrets/vodka_password \
   -v vodka-data:/data -v vodka-downloads:/downloads \

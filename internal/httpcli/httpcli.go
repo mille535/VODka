@@ -21,6 +21,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -116,7 +118,7 @@ func (c *Client) do(ctx context.Context, cancel context.CancelFunc, req *http.Re
 	req = req.WithContext(ctx)
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeURLError(err)
 	}
 	var body io.ReadCloser = resp.Body
 	if c.noData > 0 {
@@ -240,4 +242,59 @@ func (l *limitBody) Close() error {
 		return c.Close()
 	}
 	return nil
+}
+
+// sanitizeURLError rewrites the address inside a *url.Error to
+// scheme://host/[redacted], dropping user info, path and query (F30/F33).
+// The error type and wrapped error are preserved for errors.Is/As.
+func sanitizeURLError(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	scheme, host := "", ""
+	if u, perr := url.Parse(ue.URL); perr == nil {
+		scheme, host = u.Scheme, u.Host
+	}
+	newURL := ue.URL
+	if scheme != "" && host != "" {
+		newURL = scheme + "://" + host + "/[redacted]"
+	}
+	// Inner errors may embed the full URL (e.g. failed Location parse).
+	inner := ue.Err
+	if inner != nil {
+		if cleaned := redactURLInText(inner.Error()); cleaned != inner.Error() {
+			inner = errors.New(cleaned)
+		}
+	}
+	return &url.Error{Op: ue.Op, URL: newURL, Err: inner}
+}
+
+// redactURLInText replaces any http(s) URL found in text with scheme://host/[redacted].
+func redactURLInText(text string) string {
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		idx := strings.Index(text[i:], "http://")
+		j := strings.Index(text[i:], "https://")
+		if j >= 0 && (idx < 0 || j < idx) {
+			idx = j
+		}
+		if idx < 0 {
+			out.WriteString(text[i:])
+			break
+		}
+		out.WriteString(text[i : i+idx])
+		rest := text[i+idx:]
+		end := strings.IndexAny(rest, " \"' ]>\n\t")
+		if end < 0 {
+			end = len(rest)
+		}
+		if u, err := url.Parse(rest[:end]); err == nil && u.Host != "" {
+			out.WriteString(u.Scheme + "://" + u.Host + "/[redacted]")
+		} else {
+			out.WriteString(rest[:end])
+		}
+		i += idx + end
+	}
+	return out.String()
 }

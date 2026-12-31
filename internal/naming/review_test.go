@@ -59,3 +59,25 @@ func TestF10LongTitleKeepsEpisodeMarker(t *testing.T) {
 		t.Fatalf("episode marker lost in %q", parts[len(parts)-1])
 	}
 }
+
+func TestF39ReservedWindowsNames(t *testing.T) {
+	for _, tc := range []struct {
+		title string
+		want  string
+	}{
+		{"Con?", "Movies/_Con/_Con.mkv"},
+		{"nul:", "Movies/_nul/_nul.mkv"},
+		{"COM¹", "Movies/_COM¹/_COM¹.mkv"},
+		{"COM²", "Movies/_COM²/_COM².mkv"},
+		{"LPT³", "Movies/_LPT³/_LPT³.mkv"},
+		{"Who?", "Movies/Who/Who.mkv"},
+	} {
+		p, err := MoviePath(Item{ID: 1, Title: tc.title, Extension: "mkv"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p != tc.want {
+			t.Errorf("%q => %q, want %q", tc.title, p, tc.want)
+		}
+	}
+}

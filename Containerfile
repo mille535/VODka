@@ -1,7 +1,7 @@
 # VODka container image.
 #
 # Build:  podman build -t vodka .
-# Run:    podman run -d -p 8787:8787 \
+# Run:    podman run -d -p 127.0.0.1:8787:8787 \
 #           -e VODKA_PASSWORD_FILE=/run/secrets/vodka_password \
 #           -v vodka-data:/data -v vodka-downloads:/downloads \
 #           localhost/vodka
@@ -9,9 +9,10 @@
 # The image listens on 0.0.0.0:8787 inside the container so published
 # ports work. That is a non-loopback address, so the application
 # refuses to start without an access password (VODKA_PASSWORD or
-# VODKA_PASSWORD_FILE): the password is the container's access
-# boundary. There is no login page (PROGRESS.md decision 2), so keep
-# the published port behind the host firewall or a reverse proxy.
+# VODKA_PASSWORD_FILE). The password is never asked for and protects
+# nothing; whoever reaches the port has full control. There is no login
+# page (PROGRESS.md decision 2), so keep the published port behind the
+# host firewall or a reverse proxy.
 #
 # The container runs as the non-root user "vodka" (uid 1000). With
 # rootless Podman, named volumes (recommended) inherit the image's

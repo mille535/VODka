@@ -429,6 +429,11 @@ func (e *Engine) downloadURL(c candidate) (string, error) {
 	e.red.AddSecret(c.password)
 	e.red.AddSecret(c.playlistURL)
 	e.red.AddSecret(c.streamURL)
+	// F33: M3U stream links embed username/password in the path.
+	if user, pass, ok := m3uStreamCredentials(c.streamURL); ok {
+		e.red.AddSecret(user)
+		e.red.AddSecret(pass)
+	}
 	if c.sourceKind != "xtream" {
 		if c.streamURL == "" {
 			return "", errors.New("item has no download URL")
@@ -557,4 +562,18 @@ func (e *Engine) saveProgress(c candidate, done, total int64, hasTotal bool, eta
 
 func (e *Engine) saveMetadata(c candidate, done, total int64, hasTotal bool, etag, lastModified string) {
 	e.saveProgress(c, done, total, hasTotal, etag, lastModified)
+}
+
+// m3uStreamCredentials extracts username/password from a
+// /movie|series/user/pass/file stream link.
+func m3uStreamCredentials(raw string) (string, string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) == 4 && (parts[0] == "movie" || parts[0] == "series") && parts[1] != "" && parts[2] != "" {
+		return parts[1], parts[2], true
+	}
+	return "", "", false
 }

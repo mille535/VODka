@@ -25,6 +25,7 @@ import (
 const maxPosterBytes = 5 << 20 // 5 MB
 
 var (
+	ErrPosterBadURL = errors.New("invalid poster URL")
 	// ErrNoPoster reports an item without a poster URL.
 	ErrNoPoster = errors.New("item has no poster")
 	// ErrPosterBadType reports a response that is not a JPEG, PNG or
@@ -55,12 +56,12 @@ func (l *Library) Poster(ctx context.Context, itemID int64) (string, io.ReadClos
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid poster URL")
+		return "", nil, ErrPosterBadURL
 	}
 	switch u.Scheme {
 	case "http", "https":
 	default:
-		return "", nil, fmt.Errorf("invalid poster URL: scheme must be http or https")
+		return "", nil, ErrPosterBadURL
 	}
 
 	// No client-wide timeout; the idle timeout guards a stalled

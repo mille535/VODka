@@ -346,13 +346,17 @@ func (e *Engine) templates() (string, string) {
 	movie, episode := naming.MovieTemplate, naming.EpisodeTemplate
 	var value string
 	if err := e.db.QueryRow(`SELECT value FROM settings WHERE key='movie_template'`).Scan(&value); err == nil && value != "" {
-		if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Year: 2000, Extension: "mkv"}); err == nil {
-			movie = value
+		if err := naming.ValidateTemplate(value); err == nil {
+			if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Year: 2000, Extension: "mkv"}); err == nil {
+				movie = value
+			}
 		}
 	}
 	if err := e.db.QueryRow(`SELECT value FROM settings WHERE key='episode_template'`).Scan(&value); err == nil && value != "" {
-		if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Show: "Show", Season: 1, Episode: 2, Extension: "mkv"}); err == nil {
-			episode = value
+		if err := naming.ValidateTemplate(value); err == nil {
+			if _, err := naming.Render(value, naming.Item{ID: 1, Title: "x", Show: "Show", Season: 1, Episode: 2, Extension: "mkv"}); err == nil {
+				episode = value
+			}
 		}
 	}
 	return movie, episode
