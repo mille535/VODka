@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -26,33 +25,17 @@ jobs:
       - name: go test
         run: go test -short ./...
 
-  build:
-    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
+  container:
+    name: container image builds
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-            suffix: ""
-          - goos: windows
-            goarch: amd64
-            suffix: ".exe"
-    env:
-      CGO_ENABLED: 0
-      GOOS: ${{ matrix.goos }}
-      GOARCH: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: docker/setup-buildx-action@v3
+      # Build only (no push): catches Containerfile breakage on every push.
+      - name: build container image
+        uses: docker/build-push-action@v6
         with:
-          go-version-file: go.mod
-      - name: build
-        run: go build -trimpath -ldflags="-s -w" -o vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} ./cmd/vodka
-      - name: upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: vodka-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}
+          context: .
+          file: ./Containerfile
+          load: true
+          tags: vodka:ci

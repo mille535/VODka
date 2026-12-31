@@ -1,0 +1,108 @@
+name: Release
+
+# Cutting a release: tag the commit (e.g. v1.0.0) and push the tag.
+# This builds the binaries, publishes a GitHub Release, and pushes
+# the container image to ghcr.io. Binaries are amd64 only, matching
+# the Containerfile.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test:
+    name: vet and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -short ./...
+
+  binaries:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            suffix: ""
+          - goos: windows
+            goarch: amd64
+            suffix: ".exe"
+    env:
+      CGO_ENABLED: 0
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build
+        run: go build -trimpath -ldflags="-s -w" -o vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} ./cmd/vodka
+      - name: checksum
+        run: sha256sum vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} > vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}
+            vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}.sha256
+
+  release:
+    name: publish GitHub Release
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --generate-notes \
+            --title "VODka ${{ github.ref_name }}" \
+            **/*
+
+  container:
+    name: push container image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/vodka
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Containerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
