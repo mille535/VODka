@@ -134,7 +134,7 @@ func (p *Parser) Next() (Entry, error) {
 		p.pend = pending{}
 		// #EXTGRP persists across entries until another #EXTGRP line
 		// replaces or clears it (Kodi's IPTV Simple client documents
-		// it this way; see PROGRESS.md, code review item 12).
+		// it this way.
 		return entry, nil
 	}
 }
@@ -372,7 +372,7 @@ func (p *Parser) buildEntry(rawURL string) Entry {
 		} else {
 			// No marker: season 0 under the full title, and the show
 			// name is the title itself (each such episode forms its
-			// own series; see PROGRESS.md). The year stays in the show
+			// own series). The year stays in the show
 			// name, so "Christmas Special (2019)" and "(2020)" do not
 			// merge into one series (code review items 28 and 35).
 			e.Title = base

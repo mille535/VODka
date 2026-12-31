@@ -1,8 +1,7 @@
 package server_test
 
 // M4 check: "With 200,000 movies, /api/items responds in under 300 ms
-// for search, filter and sort; record the measured times in
-// PROGRESS.md." The items are seeded directly into the database; the
+// for search, filter and sort." The items are seeded directly into the database; the
 // queries then go through the full HTTP stack.
 
 import (

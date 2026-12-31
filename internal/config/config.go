@@ -1,6 +1,6 @@
 // Package config resolves startup settings. Priority, highest first:
 // flag, environment variable, value saved in Settings, default.
-// (The Settings-backed layer arrives with a later milestone; see PROGRESS.md.)
+// (The Settings-backed layer arrives with a later milestone.)
 package config
 
 import (

@@ -22,7 +22,7 @@ type DB struct {
 	// pool. The DSN pragmas give every connection a 5-second busy
 	// timeout, but a long import can hold the write lock longer than
 	// that, so writers wait for each other inside the app instead of
-	// failing with "database is locked" (see PROGRESS.md, decision 7).
+	// failing with "database is locked".
 	writeMu sync.Mutex
 }
 
@@ -178,7 +178,7 @@ var migrations = []migration{
 		// Migration 2: the counts of the last refresh (movies, episodes,
 		// live and unrecognized entries skipped, ...) are stored per
 		// source so the interface can show them after a refresh
-		// (spec section 4.2; PROGRESS.md decisions 22 and 30).
+		// (spec section 4.2).
 		version: 2,
 		stmts: []string{
 			`ALTER TABLE sources ADD COLUMN last_refresh_stats TEXT`,

@@ -21,8 +21,8 @@ jobs:
       - name: go vet
         run: go vet ./...
       # -short skips the 200,000-item performance test, whose 300 ms
-      # budget is machine-dependent; it is verified locally (see
-      # PROGRESS.md, M4) and can be run with: go test ./internal/server
+      # budget is machine-dependent; it is verified locally
+      # and can be run with: go test ./internal/server
       - name: go test
         run: go test -short ./...
 

@@ -546,7 +546,7 @@ func (l *Library) UpdateSource(ctx context.Context, id int64, in UpdateInput) (S
 // A running refresh is cancelled and awaited first: SQLite reuses
 // IDs, and the old refresh must never write into the next source
 // (code review item 7). Confirmation is a user-interface
-// responsibility (see PROGRESS.md).
+// responsibility.
 func (l *Library) DeleteSource(id int64) error {
 	l.runMu.Lock()
 	l.deleting[id] = true

@@ -225,5 +225,4 @@ CGO_ENABLED=0 go build ./cmd/vodka
 ```
 
 The only third-party dependency is `modernc.org/sqlite` (pure Go, so
-`CGO_ENABLED=0` cross-compiling works). `PROGRESS.md` records what is
-built, what is next and every decision made.
+`CGO_ENABLED=0` cross-compiling works). See the git history for what is built and the decisions made.

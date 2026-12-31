@@ -272,7 +272,7 @@ func TestEpisodesAsArrayOfArrays(t *testing.T) {
 		t.Fatalf("got %d episodes, want 3", len(info.Episodes))
 	}
 	// The array form carries no season key; the season comes from the
-	// episode's own field or stays 0 (see PROGRESS.md).
+	// episode's own field or stays 0.
 	for i, ep := range info.Episodes {
 		if ep.Season != 0 {
 			t.Errorf("episode %d season = %d, want 0", i, ep.Season)
