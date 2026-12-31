@@ -59,7 +59,7 @@ jobs:
         run: go build -trimpath -ldflags="-s -w" -o vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} ./cmd/vodka
       - name: checksum
         run: sha256sum vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} > vodka-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }}.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: vodka-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
