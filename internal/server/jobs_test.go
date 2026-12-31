@@ -47,6 +47,11 @@ func newQueueEnv(t *testing.T) *apiEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = engine.Close(ctx)
+	})
 	srv.SetEngine(engine)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

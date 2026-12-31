@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"path/filepath"
 	"bytes"
 	"io"
 	"log/slog"
@@ -70,7 +71,7 @@ func TestF32DownloadDirAndTemplates(t *testing.T) {
 	if status != 400 {
 		t.Errorf("relative download_dir: %d %v", status, body)
 	}
-	status, _ = e.do(t, "PATCH", "/api/settings", map[string]any{"download_dir": "/tmp/dl"})
+	status, _ = e.do(t, "PATCH", "/api/settings", map[string]any{"download_dir": filepath.Join(t.TempDir(), "dl")})
 	if status != 200 {
 		t.Errorf("absolute download_dir on loopback: %d", status)
 	}
@@ -93,7 +94,7 @@ func TestF32DownloadDirAndTemplates(t *testing.T) {
 	}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	req, _ := http.NewRequest("PATCH", ts.URL+"/api/settings", bytes.NewReader([]byte(`{"download_dir":"/tmp/dl"}`)))
+	req, _ := http.NewRequest("PATCH", ts.URL+"/api/settings", bytes.NewReader([]byte(`{"download_dir":"` + filepath.Join(t.TempDir(), "dl") + `"}`)))
 	req.Header.Set("Content-Type", "application/json")
 	resp, _ := http.DefaultClient.Do(req)
 	if resp.StatusCode != 400 {
