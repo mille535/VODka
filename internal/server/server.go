@@ -56,6 +56,19 @@ func (h *eventHub) broadcast(e download.Event) {
 		select {
 		case ch <- e:
 		default:
+			// Buffer full: drop progress first, keep state events (F25).
+			if e.Kind == "progress" {
+				continue
+			}
+			// Try evicting a stale progress event then retry once.
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- e:
+			default:
+			}
 		}
 	}
 }

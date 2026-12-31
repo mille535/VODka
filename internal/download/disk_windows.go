@@ -3,9 +3,18 @@
 package download
 
 import (
+	"errors"
 	"syscall"
 	"unsafe"
 )
+
+func isDiskErrno(err error) bool {
+	var en syscall.Errno
+	if errors.As(err, &en) {
+		return en == syscall.Errno(112) || en == syscall.Errno(39) // ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL
+	}
+	return false
+}
 
 var getDiskFreeSpaceEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetDiskFreeSpaceExW")
 

@@ -206,6 +206,9 @@ func (a *api) deleteSource(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, http.StatusBadRequest, "bad_request", err)
 		return
 	}
+	if a.eng != nil {
+		_ = a.eng.StopSource(id)
+	}
 	if err := a.lib.DeleteSource(id); err != nil {
 		if errors.Is(err, library.ErrSourceNotFound) {
 			a.fail(w, http.StatusNotFound, "not_found", err)

@@ -151,7 +151,12 @@ func (q ItemQuery) buildWhere() (string, []any) {
 			args = append(args, strings.ToLower(e))
 		}
 	}
-	if states, ok := statusJobs[q.Status]; ok {
+	if q.Status == "downloaded" {
+		conds = append(conds, "items.downloaded_at IS NOT NULL")
+	} else if q.Status == "not_downloaded" {
+		conds = append(conds, "items.downloaded_at IS NULL")
+		conds = append(conds, "NOT EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=items.id AND j.state IN ('queued','downloading','paused','failed'))")
+	} else if states, ok := statusJobs[q.Status]; ok {
 		verb := "EXISTS"
 		if q.Status == "not_downloaded" {
 			verb = "NOT EXISTS"

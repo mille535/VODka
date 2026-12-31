@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -64,6 +65,13 @@ func run(args []string) error {
 	}
 	defer db.Close()
 
+	// download_dir setting applies when neither flag nor env is set (F21).
+	if os.Getenv("VODKA_DOWNLOAD_DIR") == "" && !hasDownloadDirFlag(args) {
+		var v string
+		if err := db.QueryRow(`SELECT value FROM settings WHERE key='download_dir'`).Scan(&v); err == nil && v != "" {
+			cfg.DownloadDir = v
+		}
+	}
 	lib := library.New(db, red, logger)
 
 	srv, err := server.New(cfg, logger, vodka.WebFS, lib, red)
@@ -118,19 +126,13 @@ func run(args []string) error {
 	}
 }
 
-// acquireLock creates vodka.lock in the data folder so a second copy
-// exits with a clear message. The lock is removed on clean exit; after
-// a crash the stale file must be removed manually (see PROGRESS.md).
-func acquireLock(dataDir string) (func(), error) {
-	path := filepath.Join(dataDir, "vodka.lock")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("another vodka instance is already using the data folder %s", dataDir)
+func lockPath(dataDir string) string { return filepath.Join(dataDir, "vodka.lock") }
+
+func hasDownloadDirFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-download-dir" || a == "--download-dir" || strings.HasPrefix(a, "-download-dir=") || strings.HasPrefix(a, "--download-dir=") {
+			return true
 		}
-		return nil, fmt.Errorf("create lock file: %w", err)
 	}
-	fmt.Fprintf(f, "%d\n", os.Getpid())
-	f.Close()
-	return func() { os.Remove(path) }, nil
+	return false
 }

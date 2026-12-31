@@ -65,22 +65,60 @@ func (e *Engine) QueueItem(ctx context.Context, itemID int64, downloadAgain bool
 	if !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	if !downloadAgain {
-		var completed int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM jobs WHERE item_id=? AND state='completed'`, itemID).Scan(&completed); err != nil {
-			return 0, err
+	// F23: downloaded_at is the permanent record.
+	var downloadedAt sql.NullInt64
+	if err := tx.QueryRow(`SELECT downloaded_at FROM items WHERE id=?`, itemID).Scan(&downloadedAt); err != nil {
+		return 0, err
+	}
+	if !downloadAgain && downloadedAt.Valid {
+		return 0, ErrAlreadyDownloaded
+	}
+	// F1: requeue a failed job instead of adding a second one.
+	var failedID int64
+	if err := tx.QueryRow(`SELECT id FROM jobs WHERE item_id=? AND state='failed' ORDER BY id LIMIT 1`, itemID).Scan(&failedID); err == nil {
+		e.mu.Lock()
+		_, active := e.active[failedID]
+		e.mu.Unlock()
+		if active {
+			return 0, ErrAlreadyQueued
 		}
-		if completed > 0 {
-			return 0, ErrAlreadyDownloaded
+		if _, werr := tx.Exec(`UPDATE jobs SET state='queued', attempts=0, next_attempt_at=NULL, error=NULL, finished_at=NULL WHERE id=?`, failedID); werr == nil {
+			if err := tx.Commit(); err != nil {
+				return 0, err
+			}
+			e.Wake()
+			e.emitState(failedID, "queued")
+			return failedID, nil
 		}
 	}
 	var position int64
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(position),0)+1 FROM jobs`).Scan(&position); err != nil {
 		return 0, err
 	}
+	// F1: choose a path no non-completed job uses (case-insensitive)
+	// and where no file exists on disk.
+	taken := map[string]bool{}
+	rows, qerr := tx.Query(`SELECT relative_path FROM jobs WHERE state<>'completed'`)
+	if qerr == nil {
+		for rows.Next() {
+			var rp string
+			if rows.Scan(&rp) == nil {
+				taken[strings.ToLower(rp)] = true
+			}
+		}
+		rows.Close()
+	}
+	chosen := relativePath
+	for n := 2; taken[strings.ToLower(chosen)] || e.fileExists(chosen) || e.fileExists(naming.PartPath(chosen)); n++ {
+		chosen = naming.WithSuffix(relativePath, n)
+	}
+	if orphan := e.fileExists(naming.PartPath(chosen)) && !taken[strings.ToLower(chosen)]; orphan {
+		// Orphan .part with no owner: delete, never continue it.
+		_ = e.removePart(chosen)
+	}
 	result, err := tx.Exec(`INSERT INTO jobs
 		(item_id,source_id,title,state,position,relative_path,created_at)
-		VALUES (?,?,?,'queued',?,?,?)`, itemID, sourceID, title, position, relativePath, e.now().Unix())
+		VALUES (?,?,?,'queued',?,?,?)`, itemID, sourceID, title, position, chosen, e.now().Unix())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			return 0, ErrAlreadyQueued
@@ -201,8 +239,7 @@ func (e *Engine) Retry(jobID int64) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	unlock := e.db.WriteLock()
-	res, err := e.db.Exec(`UPDATE jobs SET state='queued', attempts=0, bytes_done=0,
-		bytes_total=NULL, size_verified=0, etag=NULL, last_modified=NULL,
+	res, err := e.db.Exec(`UPDATE jobs SET state='queued', attempts=0, size_verified=0,
 		next_attempt_at=NULL, error=NULL, finished_at=NULL
 		WHERE id=? AND state IN ('failed','cancelled')`, jobID)
 	unlock()
@@ -269,12 +306,38 @@ func (e *Engine) PurgeStaleJobs() error {
 	now := e.now().Unix()
 	unlock := e.db.WriteLock()
 	defer unlock()
-	_, err := e.db.Exec(`DELETE FROM jobs WHERE state='completed' AND finished_at IS NOT NULL AND finished_at<?`, now-int64(completedRetention.Seconds()))
+	if _, err := e.db.Exec(`DELETE FROM jobs WHERE state='completed' AND finished_at IS NOT NULL AND finished_at<?`, now-int64(completedRetention.Seconds())); err != nil {
+		return err
+	}
+	rows, err := e.db.Query(`SELECT id, relative_path FROM jobs WHERE state='cancelled' AND finished_at IS NOT NULL AND finished_at<?`, now-int64(cancelledRetention.Seconds()))
 	if err != nil {
 		return err
 	}
-	_, err = e.db.Exec(`DELETE FROM jobs WHERE state='cancelled' AND finished_at IS NOT NULL AND finished_at<?`, now-int64(cancelledRetention.Seconds()))
-	return err
+	type cj struct {
+		id  int64
+		rel string
+	}
+	var list []cj
+	for rows.Next() {
+		var c cj
+		if rows.Scan(&c.id, &c.rel) == nil {
+			list = append(list, c)
+		}
+	}
+	rows.Close()
+	for _, c := range list {
+		e.mu.Lock()
+		_, active := e.active[c.id]
+		e.mu.Unlock()
+		if active {
+			continue
+		}
+		if err := e.removePart(c.rel); err != nil {
+			continue // keep row, retry next time (F9)
+		}
+		_, _ = e.db.Exec(`DELETE FROM jobs WHERE id=?`, c.id)
+	}
+	return nil
 }
 
 // templates returns the naming templates saved in Settings, falling
@@ -359,12 +422,24 @@ func (e *Engine) Move(jobID int64, where string) error {
 	}
 	unlock := e.db.WriteLock()
 	defer unlock()
+	tx, err := e.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	for pos, id := range order {
-		if _, err := e.db.Exec(`UPDATE jobs SET position=? WHERE id=?`, int64(pos+1), id); err != nil {
+		var cur int64
+		if err := tx.QueryRow(`SELECT position FROM jobs WHERE id=?`, id).Scan(&cur); err != nil {
+			return err
+		}
+		if cur == int64(pos+1) {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE jobs SET position=? WHERE id=?`, int64(pos+1), id); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // Remove deletes a job from the list. Unfinished jobs are cancelled
@@ -380,15 +455,30 @@ func (e *Engine) Remove(jobID int64) error {
 		}
 		return err
 	}
-	if state == "queued" || state == "downloading" || state == "paused" {
-		if active, ok := e.active[jobID]; ok {
-			active.cancel()
-		} else if err := e.removePart(relativePath); err != nil {
-			return err
+	if _, isActive := e.active[jobID]; state == "downloading" && isActive {
+		// F8/F24: leave the row until the worker ends (finish deletes it).
+		if _, ok := e.active[jobID]; ok {
+			e.active[jobID].cancel()
+		}
+		unlock := e.db.WriteLock()
+		_, err := e.db.Exec(`UPDATE jobs SET state='cancelled', finished_at=? WHERE id=?`, e.now().Unix(), jobID)
+		unlock()
+		e.Wake()
+		return err
+	}
+	if state == "queued" || state == "paused" || state == "failed" {
+		if err := e.removePart(relativePath); err != nil {
+			return err // keep the row so the .part file stays recorded (F9)
 		}
 	}
 	unlock := e.db.WriteLock()
 	_, err := e.db.Exec(`DELETE FROM jobs WHERE id=?`, jobID)
 	unlock()
 	return err
+}
+
+// fileExists reports whether a path exists under the download root.
+func (e *Engine) fileExists(rel string) bool {
+	_, err := e.root.Stat(rootPath(rel))
+	return err == nil
 }

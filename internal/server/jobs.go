@@ -331,6 +331,11 @@ func (a *api) patchSettings(w http.ResponseWriter, r *http.Request) {
 			a.fail(w, http.StatusInternalServerError, "internal", err)
 			return
 		}
+		if key == library.SettingGlobalMax && a.eng != nil {
+			if n, err := strconv.Atoi(value); err == nil {
+				a.eng.SetGlobalMax(n)
+			}
+		}
 	}
 	settings, err := a.lib.GetSettings()
 	if err != nil {

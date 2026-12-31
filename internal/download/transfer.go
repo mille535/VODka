@@ -106,10 +106,19 @@ func (e *Engine) transfer(ctx context.Context, c candidate) transferResult {
 
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 			if total, ok := contentRangeTotal(resp.Header.Get("Content-Range")); ok {
+				// F6: a changed total or validators means a different file.
+				if savedHasTotal && total != savedTotal || !validatorsMatch(etag, lastModified, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")) {
+					resp.Body.Close()
+					if err := e.resetPart(part); err != nil {
+						return temporaryResult(err, offset, 0)
+					}
+					offset, savedTotal, savedHasTotal, etag, lastModified = 0, 0, false, "", ""
+					continue
+				}
 				savedTotal, savedHasTotal = total, true
 			}
 			resp.Body.Close()
-			if savedHasTotal && offset == savedTotal {
+			if savedHasTotal && offset == savedTotal && offset > 0 {
 				return e.finalize(c, part, offset, savedTotal, true, true, etag, lastModified)
 			}
 			if offset == 0 {
@@ -118,21 +127,45 @@ func (e *Engine) transfer(ctx context.Context, c candidate) transferResult {
 			if err := e.resetPart(part); err != nil {
 				return temporaryResult(err, offset, 0)
 			}
-			offset = 0
+			offset, savedTotal, savedHasTotal, etag, lastModified = 0, 0, false, "", ""
 			continue
 		}
 
 		total, hasTotal := int64(0), false
+		// Validate content before touching the .part file (F4/F5).
+		reader := bufio.NewReader(resp.Body)
+		if !videoContentType(resp.Header.Get("Content-Type")) {
+			resp.Body.Close()
+			return permanentResult(fmt.Errorf("response is not video (Content-Type %q)", resp.Header.Get("Content-Type")), offset)
+		}
+		first, peekErr := reader.Peek(512)
+		if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, bufio.ErrBufferFull) {
+			resp.Body.Close()
+			return temporaryResult(peekErr, offset, 0)
+		}
+		if len(first) == 0 {
+			resp.Body.Close()
+			return temporaryResult(errors.New("empty response body"), offset, 0)
+		}
+		if looksLikeHLS(first) {
+			resp.Body.Close()
+			return permanentResult(errors.New("HLS streams are not supported yet"), offset)
+		}
+		if looksLikeHTML(first) {
+			resp.Body.Close()
+			return permanentResult(errors.New("server returned an HTML error page"), offset)
+		}
 		if resp.StatusCode == http.StatusPartialContent {
 			start, end, rangeTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
 			validLength := resp.ContentLength < 0 || resp.ContentLength == end-start+1
 			if !ok || start != offset || end < start || rangeTotal <= end ||
-				(savedHasTotal && rangeTotal != savedTotal) || !validLength {
+				(savedHasTotal && rangeTotal != savedTotal) || !validLength ||
+				!validatorsMatch(etag, lastModified, resp.Header.Get("ETag"), resp.Header.Get("Last-Modified")) {
 				resp.Body.Close()
 				if err := e.resetPart(part); err != nil {
 					return temporaryResult(err, offset, 0)
 				}
-				offset = 0
+				offset, savedTotal, savedHasTotal, etag, lastModified = 0, 0, false, "", ""
 				continue
 			}
 			total, hasTotal = rangeTotal, true
@@ -145,7 +178,7 @@ func (e *Engine) transfer(ctx context.Context, c candidate) transferResult {
 					resp.Body.Close()
 					return temporaryResult(err, offset, 0)
 				}
-				offset = 0
+				offset, savedTotal, savedHasTotal, etag, lastModified = 0, 0, false, "", ""
 			}
 			if resp.ContentLength >= 0 {
 				total, hasTotal = resp.ContentLength, true
@@ -167,48 +200,59 @@ func (e *Engine) transfer(ctx context.Context, c candidate) transferResult {
 				responseLastModified = value
 			}
 		}
+		// Re-check disk space now the size is known (F18), including
+		// other running downloads' remaining bytes.
+		if hasTotal {
+			var others int64
+			_ = e.db.QueryRow(`SELECT COALESCE(SUM(bytes_total-bytes_done),0) FROM jobs WHERE state='downloading' AND id<>? AND bytes_total IS NOT NULL AND bytes_total>bytes_done`, c.id).Scan(&others)
+			if err := e.checkFreeSpace(total - offset + others); err != nil {
+				resp.Body.Close()
+				return transferResult{err: err, diskFull: true, retryAfter: -1, bytesDone: offset}
+			}
+		}
 		e.saveMetadata(c, offset, total, hasTotal, responseETag, responseLastModified)
-		return e.writeResponse(c, part, resp, offset, total, hasTotal, responseETag, responseLastModified)
+		return e.writeResponse(c, part, resp, offset, total, hasTotal, responseETag, responseLastModified, reader)
 	}
 	return temporaryResult(fmt.Errorf("could not obtain a usable range response"), offset, 0)
 }
 
 // writeResponse validates and copies one usable response into the .part file,
 // then flushes, closes and publishes it without overwriting an existing file.
-func (e *Engine) writeResponse(c candidate, part string, resp *http.Response, offset, total int64, hasTotal bool, etag, lastModified string) transferResult {
+func (e *Engine) writeResponse(c candidate, part string, resp *http.Response, offset, total int64, hasTotal bool, etag, lastModified string, reader *bufio.Reader) transferResult {
 	defer resp.Body.Close()
-	if !videoContentType(resp.Header.Get("Content-Type")) {
-		return permanentResult(fmt.Errorf("response is not video (Content-Type %q)", resp.Header.Get("Content-Type")), offset)
-	}
-	reader := bufio.NewReader(resp.Body)
-	first, err := reader.Peek(512)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
-		return temporaryResult(err, offset, 0)
-	}
-	if looksLikeHLS(first) {
-		return permanentResult(errors.New("HLS streams are not supported yet"), offset)
-	}
-	if looksLikeHTML(first) {
-		return permanentResult(errors.New("server returned an HTML error page"), offset)
-	}
+	// Content-type / first-block checks already ran in transfer (F4/F5).
 
-	if err := e.root.MkdirAll(rootPath(filepath.Dir(part)), 0o700); err != nil {
+	if err := e.root.MkdirAll(rootPath(filepath.Dir(part)), 0o777); err != nil {
 		return temporaryResult(err, offset, 0)
 	}
-	file, err := e.root.OpenFile(rootPath(part), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return temporaryResult(err, offset, 0)
+	var file *os.File
+	var err error
+	if offset > 0 {
+		// F3: open without O_CREATE and require the exact expected size.
+		file, err = e.root.OpenFile(rootPath(part), os.O_RDWR, 0o666)
+		if err != nil {
+			_ = e.root.Remove(rootPath(part))
+			return temporaryResult(fmt.Errorf("part file missing or changed before resume: %w", err), 0, 0)
+		}
+		info, serr := file.Stat()
+		if serr != nil || info.Size() != offset {
+			_ = file.Close()
+			_ = e.root.Remove(rootPath(part))
+			return temporaryResult(errors.New("part file size does not match resume position"), 0, 0)
+		}
+	} else {
+		// F7: never truncate an existing .part; delete then create O_EXCL.
+		_ = e.root.Remove(rootPath(part))
+		file, err = e.root.OpenFile(rootPath(part), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o666)
+		if err != nil {
+			return temporaryResult(err, 0, 0)
+		}
 	}
 	defer func() {
 		if file != nil {
 			_ = file.Close()
 		}
 	}()
-	if offset == 0 {
-		if err := file.Truncate(0); err != nil {
-			return temporaryResult(err, 0, 0)
-		}
-	}
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return temporaryResult(err, offset, 0)
 	}
@@ -264,9 +308,29 @@ func (e *Engine) writeErrorResult(err error, transferred, done, total int64, has
 	return result
 }
 
+// diskFullError carries the missing byte count as a typed value (F18).
+type diskFullError struct{ needed int64 }
+
+func (e diskFullError) Error() string {
+	return fmt.Sprintf("%s: free up %d bytes to continue", ErrDiskFull, e.needed)
+}
+func (e diskFullError) Unwrap() error { return ErrDiskFull }
+
+func (e *Engine) checkFreeSpace(remaining int64) error {
+	free, err := e.freeSpace(e.dir)
+	if err != nil {
+		return err
+	}
+	if free < uint64(remaining)+diskSpaceReserve {
+		return diskFullError{needed: int64(uint64(remaining)+diskSpaceReserve) - int64(free)}
+	}
+	return nil
+}
+
 // finalize publishes a complete part file using a hard link. Link fails if
 // the destination exists, giving atomic no-overwrite behavior on Linux and
-// Windows; removing the part name then completes the move.
+// Windows; removing the part name then completes the move. The final name
+// and size are recorded in publish_path first (F7) so a crash can recover.
 func (e *Engine) finalize(c candidate, part string, done, total int64, hasTotal, verified bool, etag, lastModified string) transferResult {
 	if hasTotal && done != total {
 		return temporaryResult(fmt.Errorf("final size %d does not match expected %d", done, total), done, 0)
@@ -278,7 +342,7 @@ func (e *Engine) finalize(c candidate, part string, done, total int64, hasTotal,
 	if info.Size() != done {
 		return temporaryResult(fmt.Errorf("part file size changed during download"), info.Size(), 0)
 	}
-	if err := e.root.MkdirAll(rootPath(filepath.Dir(c.relativePath)), 0o700); err != nil {
+	if err := e.root.MkdirAll(rootPath(filepath.Dir(c.relativePath)), 0o777); err != nil {
 		return temporaryResult(err, done, 0)
 	}
 	final := c.relativePath
@@ -286,8 +350,15 @@ func (e *Engine) finalize(c candidate, part string, done, total int64, hasTotal,
 		if suffix > 1 {
 			final = naming.WithSuffix(c.relativePath, suffix)
 		}
-		err := e.root.Link(rootPath(part), rootPath(final))
-		if err == nil {
+		if _, statErr := e.root.Stat(rootPath(final)); statErr == nil {
+			continue
+		}
+		// Record intent before linking (F7).
+		unlock := e.db.WriteLock()
+		_, _ = e.db.Exec(`UPDATE jobs SET publish_path=?, bytes_done=? WHERE id=?`, final, done, c.id)
+		unlock()
+		linkErr := e.linkFile(rootPath(part), rootPath(final))
+		if linkErr == nil {
 			if removeErr := e.root.Remove(rootPath(part)); removeErr != nil {
 				e.log.Error("remove part after publish", "error", removeErr)
 			}
@@ -295,10 +366,22 @@ func (e *Engine) finalize(c candidate, part string, done, total int64, hasTotal,
 				hasTotal: hasTotal, sizeVerified: verified, etag: etag, lastModified: lastModified,
 				retryAfter: -1}
 		}
-		if _, statErr := e.root.Stat(rootPath(final)); statErr == nil {
-			continue
+		// F11: fall back to reserving the name then renaming (no hard links).
+		reserve, rerr := e.root.OpenFile(rootPath(final), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+		if rerr != nil {
+			if _, statErr := e.root.Stat(rootPath(final)); statErr == nil {
+				continue
+			}
+			return temporaryResult(linkErr, done, 0)
 		}
-		return temporaryResult(err, done, 0)
+		_ = reserve.Close()
+		if renErr := e.root.Rename(rootPath(part), rootPath(final)); renErr != nil {
+			_ = e.root.Remove(rootPath(final))
+			return temporaryResult(renErr, done, 0)
+		}
+		return transferResult{finalPath: final, bytesDone: done, bytesTotal: total,
+			hasTotal: hasTotal, sizeVerified: verified, etag: etag, lastModified: lastModified,
+			retryAfter: -1}
 	}
 }
 
@@ -314,14 +397,31 @@ func (e *Engine) partSize(part string) (int64, error) {
 }
 
 func (e *Engine) resetPart(part string) error {
-	if err := e.root.MkdirAll(rootPath(filepath.Dir(part)), 0o700); err != nil {
+	if err := e.root.MkdirAll(rootPath(filepath.Dir(part)), 0o777); err != nil {
 		return err
 	}
-	file, err := e.root.OpenFile(rootPath(part), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	// F7: never truncate in place (could hit a hard-linked final file).
+	if err := e.root.Remove(rootPath(part)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := e.root.OpenFile(rootPath(part), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if err != nil {
 		return err
 	}
 	return file.Close()
+}
+
+// validatorsMatch (F6): strong ETags must match; otherwise Last-Modified
+// must match when both sides present.
+func validatorsMatch(savedETag, savedLM, newETag, newLM string) bool {
+	strong := func(s string) bool { return s != "" && !strings.HasPrefix(s, "W/") }
+	if strong(savedETag) && strong(newETag) {
+		return savedETag == newETag
+	}
+	if savedLM != "" && newLM != "" {
+		return savedLM == newLM
+	}
+	return true
 }
 
 func (e *Engine) downloadURL(c candidate) (string, error) {
@@ -432,16 +532,21 @@ func isDiskError(err error) bool {
 	if errors.Is(err, ErrDiskFull) {
 		return true
 	}
+	if isDiskErrno(err) {
+		return true
+	}
 	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "no space left") || strings.HasPrefix(message, "disk full")
+	return strings.Contains(message, "no space left") || strings.HasPrefix(message, "disk full") || strings.Contains(message, "not enough space on the disk") || strings.Contains(message, "disk quota exceeded")
 }
 
 // saveProgress throttling is handled by the transfer loop's callers; this
 // method is the single database write path for progress and validators.
 func (e *Engine) saveProgress(c candidate, done, total int64, hasTotal bool, etag, lastModified string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	unlock := e.db.WriteLock()
+	// F16: take the write lock first and skip when busy; never hold e.mu.
+	unlock := e.db.TryWriteLock()
+	if unlock == nil {
+		return
+	}
 	_, err := e.db.Exec(`UPDATE jobs SET bytes_done=?, bytes_total=?, size_verified=?, etag=?, last_modified=? WHERE id=?`,
 		done, nullInt(total, hasTotal), 0, nullString(etag), nullString(lastModified), c.id)
 	unlock()

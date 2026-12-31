@@ -126,7 +126,7 @@ saves progress and exits within 10 seconds.
 database.** Anyone who can read that file can read your credentials.
 Protections in place:
 
-- On Linux the data folder is created `0700` and the database `0600`, so
+- Downloaded folders/files use `0777`/`0666` so the system umask decides and media servers running as another user can read them. The data folder is created `0700` and the database `0600`, so
   only your user can read them. On Windows VODka relies on your user
   profile's permissions.
 - Every log line, stored error and API error passes through a redactor

@@ -785,7 +785,11 @@ async function renderQueueView() {
       row.children[3].textContent = p.speed ? formatSpeed(p.speed) : "";
     } catch {}
   });
-  es.addEventListener("state", () => renderQueueView());
+  let stateTimer = null;
+  es.addEventListener("state", () => {
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(() => renderQueueView(), 150);
+  });
   es.addEventListener("disk_full", (ev) => {
     try {
       const d = JSON.parse(ev.data);
@@ -1066,12 +1070,26 @@ async function renderSettingsView() {
     viewEl.append(box);
     await previewPath();
   }
+  const extraFields = {};
+  for (const [key, label] of [["global_max", "Maximum simultaneous downloads (1-10)"], ["download_dir", "Download folder (applies after restart)"]]) {
+    const box = el("div", "filter-group");
+    box.append(el("div", "filter-label", label));
+    const input = el("input", "extra-input");
+    input.dataset.key = key;
+    input.value = settings[key] || "";
+    box.append(input);
+    viewEl.append(box);
+    extraFields[key] = input;
+  }
   const save = button("Save settings", "", async () => {
     try {
       const body = {};
       viewEl.querySelectorAll(".template-input").forEach((inp) => {
         body[inp.dataset.key] = inp.value;
       });
+      for (const key in extraFields) {
+        if (extraFields[key].value.trim() !== "") body[key] = extraFields[key].value.trim();
+      }
       await fetchJSON("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },

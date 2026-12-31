@@ -78,6 +78,7 @@ func New(o Options) *Client {
 	o = o.withDefaults()
 	tr := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: o.Connect}).DialContext,
+		TLSHandshakeTimeout:   o.Connect,
 		ResponseHeaderTimeout: o.Headers,
 	}
 	return &Client{
@@ -153,14 +154,20 @@ type idleBody struct {
 	timeout time.Duration
 	stop    chan struct{}
 
-	mu   sync.Mutex
-	last time.Time
+	mu      sync.Mutex
+	last    time.Time
+	reading atomic.Bool // only count idle time while a Read is blocked (F16)
 
 	timedOut atomic.Bool
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
+	b.reading.Store(true)
+	b.mu.Lock()
+	b.last = time.Now()
+	b.mu.Unlock()
 	n, err := b.ReadCloser.Read(p)
+	b.reading.Store(false)
 	if n > 0 {
 		b.mu.Lock()
 		b.last = time.Now()
@@ -195,6 +202,9 @@ func (b *idleBody) watch() {
 		case <-b.stop:
 			return
 		case <-t.C:
+			if !b.reading.Load() {
+				continue
+			}
 			b.mu.Lock()
 			age := time.Since(b.last)
 			b.mu.Unlock()

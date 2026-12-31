@@ -66,7 +66,7 @@ func SanitizeComponent(value string, id int64) string {
 		space = false
 		b.WriteRune(r)
 	}
-	s := strings.TrimRight(b.String(), ". ")
+	s := strings.Trim(b.String(), " .\t\n\r")
 	if s == "" {
 		s = fmt.Sprintf("Untitled %d", id)
 	}
@@ -152,40 +152,74 @@ func Render(template string, item Item) (string, error) {
 	}
 	// Optional default-template fields disappear together with their
 	// punctuation when metadata is missing, including for custom templates.
+	// A title/show with no usable characters (only ? * etc.) counts as missing (F10).
 	if item.Year <= 0 {
 		template = strings.ReplaceAll(template, " ({year})", "")
 		template = strings.ReplaceAll(template, "({year})", "")
 	}
-	if strings.TrimSpace(item.Title) == "" {
+	titleMissing := !hasUsable(item.Title)
+	showMissing := !hasUsable(item.Show)
+	if titleMissing {
 		template = strings.ReplaceAll(template, " - {title}", "")
 		template = strings.ReplaceAll(template, " -{title}", "")
 	}
 	ext := CleanExtension(item.Extension)
 	show := item.Show
-	if show == "" {
+	if showMissing || show == "" {
 		show = item.Title
+	}
+	if !hasUsable(show) {
+		show = fmt.Sprintf("Untitled %d", item.ID)
+	}
+	if titleMissing {
+		item.Title = fmt.Sprintf("Untitled %d", item.ID)
 	}
 	year := ""
 	if item.Year > 0 {
 		year = fmt.Sprintf("%d", item.Year)
 	}
-	replacements := strings.NewReplacer(
-		"{season:02}", fmt.Sprintf("%02d", item.Season),
-		"{episode:02}", fmt.Sprintf("%02d", item.Episode),
-		"{title}", item.Title,
-		"{show}", show,
-		"{year}", year,
-		"{season}", fmt.Sprintf("%d", item.Season),
-		"{episode}", fmt.Sprintf("%d", item.Episode),
-		"{ext}", ext,
-		"{id}", fmt.Sprintf("%d", item.ID),
-	)
-	parts := strings.Split(template, "/")
-	for i := range parts {
-		parts[i] = SanitizeComponent(replacements.Replace(parts[i]), item.ID)
+	// Shorten title/show first when a component would exceed 180 bytes, so
+	// season/episode and year survive (F10); only as a last resort does
+	// SanitizeComponent truncate the end.
+	curTitle, curShow := item.Title, show
+	for {
+		r := strings.NewReplacer(
+			"{season:02}", fmt.Sprintf("%02d", item.Season),
+			"{episode:02}", fmt.Sprintf("%02d", item.Episode),
+			"{title}", curTitle, "{show}", curShow, "{year}", year,
+			"{season}", fmt.Sprintf("%d", item.Season),
+			"{episode}", fmt.Sprintf("%d", item.Episode),
+			"{ext}", ext, "{id}", fmt.Sprintf("%d", item.ID),
+		)
+		parts := strings.Split(template, "/")
+		tooLong := false
+		for i := range parts {
+			raw := r.Replace(parts[i])
+			if len(raw) > 180 {
+				tooLong = true
+			}
+			parts[i] = SanitizeComponent(raw, item.ID)
+		}
+		if !tooLong {
+			return strings.Join(parts, "/"), nil
+		}
+		if len(curTitle) <= 1 && len(curShow) <= 1 {
+			return strings.Join(parts, "/"), nil
+		}
+		curTitle = limitUTF8(curTitle, max(1, len(curTitle)*3/4))
+		curShow = limitUTF8(curShow, max(1, len(curShow)*3/4))
 	}
+}
 
-	return strings.Join(parts, "/"), nil
+// hasUsable reports whether s contains a character that survives sanitisation.
+func hasUsable(s string) bool {
+	for _, r := range s {
+		if r == '<' || r == '>' || r == ':' || r == '"' || r == '/' || r == '\\' || r == '|' || r == '?' || r == '*' || r == '.' || unicode.IsControl(r) || unicode.IsSpace(r) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // MoviePath returns the default movie path, omitting the year when unknown.
@@ -199,7 +233,7 @@ func MoviePath(item Item) (string, error) {
 
 // EpisodePath returns the default TV path, omitting a missing episode title.
 func EpisodePath(item Item) (string, error) {
-	if strings.TrimSpace(item.Title) == "" {
+	if !hasUsable(item.Title) {
 		return Render(EpisodeNoTitleTemplate, item)
 	}
 	return Render(EpisodeTemplate, item)

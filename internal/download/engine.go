@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,6 +101,8 @@ type Engine struct {
 	root *os.Root
 
 	globalMax int
+	linkFile  func(string, string) error
+	blocked   map[int64]bool // sources blocked by StopSource (F20)
 	delays    []time.Duration
 	now       func() time.Time
 	freeSpace func(string) (uint64, error)
@@ -142,7 +146,15 @@ func New(opts Options) (*Engine, error) {
 		opts.Logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
 	if opts.GlobalMax <= 0 {
-		opts.GlobalMax = DefaultGlobalLimit
+		var v string
+		if err := opts.DB.QueryRow(`SELECT value FROM settings WHERE key='global_max'`).Scan(&v); err == nil {
+			if n, perr := strconv.Atoi(v); perr == nil && n >= 1 && n <= 10 {
+				opts.GlobalMax = n
+			}
+		}
+		if opts.GlobalMax <= 0 {
+			opts.GlobalMax = DefaultGlobalLimit
+		}
 	}
 	if opts.RetryDelays == nil {
 		opts.RetryDelays = []time.Duration{10 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
@@ -162,9 +174,10 @@ func New(opts Options) (*Engine, error) {
 		hc: httpcli.New(httpOpts), root: root, globalMax: opts.GlobalMax,
 		delays: append([]time.Duration(nil), opts.RetryDelays...), now: opts.Now,
 		freeSpace: opts.FreeSpace, progress: opts.ProgressHandler, events: opts.EventHandler,
-		active: make(map[int64]activeJob), sourceActive: make(map[int64]int),
+		active: make(map[int64]activeJob), sourceActive: make(map[int64]int), blocked: make(map[int64]bool),
 		wake: make(chan struct{}, 1),
 	}
+	e.linkFile = root.Link
 	if e.progress == nil {
 		e.progress = func(Progress) {}
 	}
@@ -188,6 +201,12 @@ func (e *Engine) Start() error {
 	}
 	e.mu.Unlock()
 
+	if err := e.recoverPublish(); err != nil {
+		e.log.Warn("recover publish", "error", err)
+	}
+	if err := e.dedupPaths(); err != nil {
+		e.log.Warn("dedup paths", "error", err)
+	}
 	unlock := e.db.WriteLock()
 	_, err := e.db.Exec(`UPDATE jobs SET state='queued', next_attempt_at=NULL,
 		error=NULL, finished_at=NULL WHERE state='downloading'`)
@@ -305,6 +324,7 @@ func (e *Engine) schedule() {
 			return
 		}
 		if !diskFull && !full {
+			e.repairStuckJobs()
 			if e.now().Sub(e.lastPurge) > time.Minute {
 				if err := e.PurgeStaleJobs(); err == nil {
 					e.lastPurge = e.now()
@@ -318,7 +338,8 @@ func (e *Engine) schedule() {
 				continue
 			}
 		}
-		timer := time.NewTimer(50 * time.Millisecond)
+		wait := e.nextRetryWait()
+		timer := time.NewTimer(wait)
 		select {
 		case <-e.wake:
 			if !timer.Stop() {
@@ -335,6 +356,7 @@ func (e *Engine) schedule() {
 // dispatchOne starts at most one job. It skips jobs whose source is at its
 // limit, so a busy source does not block other sources behind it.
 func (e *Engine) dispatchOne() (bool, error) {
+	busy := e.busySourceIDs()
 	rows, err := e.db.Query(`SELECT j.id, COALESCE(j.item_id,0), COALESCE(j.source_id,0),
 		j.title, j.relative_path, j.bytes_done, j.bytes_total, j.attempts,
 		COALESCE(j.etag,''), COALESCE(j.last_modified,''),
@@ -367,9 +389,14 @@ func (e *Engine) dispatchOne() (bool, error) {
 			c.bytesTotal = total.Int64
 			c.hasTotal = true
 		}
+		if busy[c.sourceID] {
+			continue
+		}
 		started, err := e.startCandidate(&c)
 		if err != nil {
-			return false, err
+			// Per-job errors (F13) must not stop the queue; startCandidate
+			// has already recorded a retry for that job.
+			continue
 		}
 		if started {
 			return true, nil
@@ -381,7 +408,7 @@ func (e *Engine) dispatchOne() (bool, error) {
 func (e *Engine) startCandidate(c *candidate) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.stopping || e.diskFull || e.globalActive >= e.globalMax {
+	if e.stopping || e.diskFull || e.globalActive >= e.globalMax || e.blocked[c.sourceID] {
 		return false, nil
 	}
 	if _, ok := e.active[c.id]; ok {
@@ -409,10 +436,15 @@ func (e *Engine) startCandidate(c *candidate) (bool, error) {
 			e.pauseAllLocked(err)
 			return false, nil
 		}
-		return false, err
+		// F13: apply to this job only, with a retry, then continue.
+		unlock := e.db.WriteLock()
+		_, werr := e.db.Exec(`UPDATE jobs SET state='queued', next_attempt_at=?, error=? WHERE id=? AND state='queued'`,
+			e.now().Add(e.retryDelay(c.attempts+1)).Unix(), e.red.Replace(err.Error()), c.id)
+		unlock()
+		return false, werr
 	}
 	unlock := e.db.WriteLock()
-	res, err := e.db.Exec(`UPDATE jobs SET state='downloading', attempts=attempts+1,
+	res, err := e.db.Exec(`UPDATE jobs SET state='downloading',
 		next_attempt_at=NULL, error=NULL, finished_at=NULL WHERE id=? AND state='queued'`, c.id)
 	unlock()
 	if err != nil {
@@ -427,6 +459,7 @@ func (e *Engine) startCandidate(c *candidate) (bool, error) {
 	e.globalActive++
 	e.workers.Add(1)
 	go e.run(*c, ctx, cancel)
+	e.emitState(c.id, "downloading")
 	return true, nil
 }
 
@@ -443,6 +476,7 @@ func (e *Engine) finish(c candidate, result transferResult) {
 
 	var state string
 	var attempts int
+	newState := state
 	err := e.db.QueryRow(`SELECT state, attempts FROM jobs WHERE id=?`, c.id).Scan(&state, &attempts)
 	if err != nil {
 		e.releaseActive(c.id)
@@ -450,9 +484,9 @@ func (e *Engine) finish(c candidate, result transferResult) {
 		e.Wake()
 		return
 	}
-	if state != "downloading" && state != "paused" && state != "cancelled" {
+	if result.err != nil && state != "downloading" && state != "paused" && state != "cancelled" {
 		// A resume action may have changed the state while this worker was
-		// finishing. Never let the stale result overwrite the newer queue state.
+		// finishing. Never let a stale failure overwrite the newer queue state.
 		e.releaseActive(c.id)
 		e.workers.Done()
 		e.Wake()
@@ -460,24 +494,34 @@ func (e *Engine) finish(c candidate, result transferResult) {
 	}
 	if result.err == nil {
 		unlock := e.db.WriteLock()
-		_, writeErr := e.db.Exec(`UPDATE jobs SET state='completed', relative_path=?,
+		_, writeErr := e.db.Exec(`UPDATE jobs SET state='completed', relative_path=?, publish_path=NULL,
 			bytes_done=?, bytes_total=?, size_verified=?, etag=?, last_modified=?,
 			error=NULL, next_attempt_at=NULL, finished_at=? WHERE id=?`,
 			result.finalPath, result.bytesDone, nullInt(result.bytesTotal, result.hasTotal),
 			boolInt(result.sizeVerified), nullString(result.etag), nullString(result.lastModified),
 			e.now().Unix(), c.id)
+		if writeErr == nil {
+			_, _ = e.db.Exec(`UPDATE items SET downloaded_at=? WHERE id=?`, e.now().Unix(), c.itemID)
+		}
 		unlock()
 		if writeErr != nil {
 			e.log.Error("complete job", "job_id", c.id, "error", writeErr)
 		}
+		newState = "completed"
 		e.emit(Progress{JobID: c.id, State: "completed", BytesDone: result.bytesDone,
 			BytesTotal: result.bytesTotal, HasTotal: result.hasTotal, UpdatedAt: e.now()})
 	} else if state == "paused" || state == "cancelled" {
+		newState = state
 		if state == "cancelled" {
-			_ = e.removePart(c.relativePath)
-			unlock := e.db.WriteLock()
-			_, _ = e.db.Exec(`DELETE FROM jobs WHERE id=? AND state='cancelled'`, c.id)
-			unlock()
+			if err := e.removePart(c.relativePath); err != nil {
+				e.log.Error("remove part on cancel", "job_id", c.id, "error", err)
+				// Keep the row: it is the only record of the .part file (F9).
+			} else {
+				unlock := e.db.WriteLock()
+				_, _ = e.db.Exec(`DELETE FROM jobs WHERE id=? AND state='cancelled'`, c.id)
+				unlock()
+				e.emitState(c.id, "deleted")
+			}
 		}
 		e.emit(Progress{JobID: c.id, State: state, BytesDone: result.bytesDone,
 			BytesTotal: c.bytesTotal, HasTotal: c.hasTotal, UpdatedAt: e.now()})
@@ -492,8 +536,10 @@ func (e *Engine) finish(c candidate, result transferResult) {
 			e.log.Error("save interrupted job", "job_id", c.id, "error", writeErr)
 		}
 	} else if result.diskFull {
+		newState = "paused"
 		e.pauseAllLocked(result.err)
 	} else if result.permanent {
+		newState = "failed"
 		unlock := e.db.WriteLock()
 		_, writeErr := e.db.Exec(`UPDATE jobs SET state='failed', error=?, finished_at=?
 			WHERE id=?`, e.red.Replace(result.err.Error()), e.now().Unix(), c.id)
@@ -502,10 +548,12 @@ func (e *Engine) finish(c candidate, result transferResult) {
 			e.log.Error("complete failed job", "job_id", c.id, "error", writeErr)
 		}
 	} else {
+		attempts++
 		if result.transferred > LargeTransferReset {
 			attempts = 0
 		}
 		if attempts >= MaxRetry+1 {
+			newState = "failed"
 			unlock := e.db.WriteLock()
 			_, writeErr := e.db.Exec(`UPDATE jobs SET state='failed', error=?, finished_at=?
 				WHERE id=?`, e.red.Replace(result.err.Error()), e.now().Unix(), c.id)
@@ -514,6 +562,7 @@ func (e *Engine) finish(c candidate, result transferResult) {
 				e.log.Error("complete failed job", "job_id", c.id, "error", writeErr)
 			}
 		} else {
+			newState = "queued"
 			delay := e.retryDelay(attempts)
 			if result.retryAfter >= 0 {
 				delay = result.retryAfter
@@ -529,6 +578,7 @@ func (e *Engine) finish(c candidate, result transferResult) {
 			}
 		}
 	}
+	e.emitState(c.id, newState)
 	e.releaseActive(c.id)
 	e.workers.Done()
 	e.Wake()
@@ -549,8 +599,9 @@ func (e *Engine) releaseActive(id int64) {
 func (e *Engine) pauseAllLocked(cause error) {
 	e.diskFull = true
 	var needed int64
-	if _, err := fmt.Sscanf(cause.Error(), "not enough disk space: free up %d bytes to continue", &needed); err != nil {
-		needed = 0
+	var dfe diskFullError
+	if errors.As(cause, &dfe) {
+		needed = dfe.needed
 	}
 	e.diskNeeded = needed
 	message := e.red.Replace(cause.Error())
@@ -634,7 +685,7 @@ func (e *Engine) ensureDiskSpace(c *candidate) error {
 		return err
 	}
 	if free < needed {
-		return fmt.Errorf("%w: free up %d bytes to continue", ErrDiskFull, needed)
+		return diskFullError{needed: int64(needed) - int64(free)}
 	}
 	return nil
 }
@@ -671,4 +722,228 @@ func boolInt(v bool) any {
 		return 1
 	}
 	return 0
+}
+
+// SetGlobalMax applies a new global limit immediately (F21).
+func (e *Engine) SetGlobalMax(n int) {
+	if n < 1 {
+		n = 1
+	}
+	e.mu.Lock()
+	e.globalMax = n
+	e.mu.Unlock()
+	e.Wake()
+}
+
+// busySourceIDs returns sources whose effective limit is reached.
+func (e *Engine) busySourceIDs() map[int64]bool {
+	e.mu.Lock()
+	counts := e.sourceActive
+	e.mu.Unlock()
+	busy := map[int64]bool{}
+	for id, n := range counts {
+		var maxParallel, providerMax int
+		_ = e.db.QueryRow(`SELECT COALESCE(max_parallel,1), COALESCE(provider_max_connections,0) FROM sources WHERE id=?`, id).Scan(&maxParallel, &providerMax)
+		limit := maxParallel
+		if limit < 1 {
+			limit = 1
+		}
+		if providerMax > 0 && limit > providerMax {
+			limit = providerMax
+		}
+		if n >= limit {
+			busy[id] = true
+		}
+	}
+	return busy
+}
+
+func (e *Engine) nextRetryWait() time.Duration {
+	var next sql.NullInt64
+	_ = e.db.QueryRow(`SELECT MIN(next_attempt_at) FROM jobs WHERE state='queued' AND next_attempt_at IS NOT NULL`).Scan(&next)
+	if !next.Valid {
+		return time.Second
+	}
+	d := time.Until(time.Unix(next.Int64, 0))
+	if d < 0 {
+		return 0
+	}
+	if d > time.Second {
+		return time.Second
+	}
+	return d
+}
+
+// repairStuckJobs requeues downloading jobs with no live worker (F12).
+func (e *Engine) repairStuckJobs() {
+	rows, err := e.db.Query(`SELECT id FROM jobs WHERE state='downloading'`)
+	if err != nil {
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	e.mu.Lock()
+	for _, id := range ids {
+		if _, ok := e.active[id]; !ok {
+			unlock := e.db.WriteLock()
+			if e.diskFull {
+				_, _ = e.db.Exec(`UPDATE jobs SET state='paused', next_attempt_at=NULL WHERE id=? AND state='downloading'`, id)
+			} else {
+				_, _ = e.db.Exec(`UPDATE jobs SET state='queued', next_attempt_at=NULL, error=NULL WHERE id=? AND state='downloading'`, id)
+			}
+			unlock()
+		}
+	}
+	e.mu.Unlock()
+}
+
+// recoverPublish reconciles jobs interrupted while publishing (F7).
+func (e *Engine) recoverPublish() error {
+	rows, err := e.db.Query(`SELECT id, relative_path, publish_path, bytes_done FROM jobs WHERE publish_path IS NOT NULL AND state<>'completed'`)
+	if err != nil {
+		return err
+	}
+	type pub struct {
+		id, done    int64
+		part, final string
+	}
+	var list []pub
+	for rows.Next() {
+		var p pub
+		if rows.Scan(&p.id, &p.part, &p.final, &p.done) == nil {
+			list = append(list, p)
+		}
+	}
+	rows.Close()
+	for _, p := range list {
+		partInfo, partErr := e.root.Stat(rootPath(naming.PartPath(p.part)))
+		finalInfo, finalErr := e.root.Stat(rootPath(p.final))
+		done := false
+		switch {
+		case partErr == nil && finalErr == nil && os.SameFile(partInfo, finalInfo):
+			_ = e.root.Remove(rootPath(naming.PartPath(p.part)))
+			done = true
+		case partErr != nil && finalErr == nil && finalInfo.Size() == p.done:
+			done = true
+		case finalErr == nil && finalInfo.Size() == 0 && partErr == nil && partInfo.Size() > 0:
+			// Interrupted reservation (F11): drop empty final, requeue.
+			_ = e.root.Remove(rootPath(p.final))
+			_, _ = e.db.Exec(`UPDATE jobs SET publish_path=NULL, state='queued', next_attempt_at=NULL WHERE id=?`, p.id)
+			continue
+		default:
+			_, _ = e.db.Exec(`UPDATE jobs SET publish_path=NULL, state='queued', next_attempt_at=NULL WHERE id=?`, p.id)
+			continue
+		}
+		if done {
+			unlock := e.db.WriteLock()
+			_, _ = e.db.Exec(`UPDATE jobs SET state='completed', relative_path=?, publish_path=NULL, finished_at=? WHERE id=?`, p.final, time.Now().Unix(), p.id)
+			unlock()
+		}
+	}
+	return nil
+}
+
+// dedupPaths gives jobs sharing a path separate paths at startup (F1).
+func (e *Engine) dedupPaths() error {
+	rows, err := e.db.Query(`SELECT id, relative_path FROM jobs WHERE state IN ('queued','downloading','paused','failed','cancelled') ORDER BY position, id`)
+	if err != nil {
+		return err
+	}
+	seen := map[string]int64{}
+	var toFix []int64
+	var paths []string
+	for rows.Next() {
+		var id int64
+		var path string
+		if rows.Scan(&id, &path) != nil {
+			continue
+		}
+		key := strings.ToLower(path)
+		if prev, ok := seen[key]; ok && prev != id {
+			toFix = append(toFix, id)
+			paths = append(paths, path)
+		} else {
+			seen[key] = id
+		}
+	}
+	rows.Close()
+	for i, id := range toFix {
+		suffixed := naming.WithSuffix(paths[i], 2)
+		for n := 3; ; n++ {
+			if _, ok := seen[strings.ToLower(suffixed)]; !ok {
+				break
+			}
+			suffixed = naming.WithSuffix(paths[i], n)
+		}
+		seen[strings.ToLower(suffixed)] = id
+		unlock := e.db.WriteLock()
+		_, _ = e.db.Exec(`UPDATE jobs SET relative_path=?, bytes_done=0, bytes_total=NULL, etag=NULL, last_modified=NULL WHERE id=?`, suffixed, id)
+		unlock()
+		_ = e.root.Remove(rootPath(naming.PartPath(paths[i])))
+	}
+	return nil
+}
+
+// StopSource blocks new jobs for a source, cancels its workers and
+// removes their .part files and rows (F20).
+func (e *Engine) StopSource(sourceID int64) error {
+	e.mu.Lock()
+	e.blocked[sourceID] = true
+	var jobs []int64
+	rows, _ := e.db.Query(`SELECT id, relative_path FROM jobs WHERE source_id=? AND state IN ('queued','downloading','paused','failed','cancelled')`, sourceID)
+	var parts map[int64]string
+	parts = map[int64]string{}
+	for rows != nil && rows.Next() {
+		var id int64
+		var rel string
+		if rows.Scan(&id, &rel) == nil {
+			jobs = append(jobs, id)
+			parts[id] = rel
+		}
+	}
+	if rows != nil {
+		rows.Close()
+	}
+	unlock := e.db.WriteLock()
+	_, _ = e.db.Exec(`UPDATE jobs SET state='cancelled', finished_at=? WHERE source_id=? AND state IN ('queued','downloading','paused')`, e.now().Unix(), sourceID)
+	unlock()
+	for _, id := range jobs {
+		if a, ok := e.active[id]; ok {
+			a.cancel()
+		}
+	}
+	e.mu.Unlock()
+	// Wait for workers to stop, then remove parts and rows.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		e.mu.Lock()
+		any := false
+		for _, id := range jobs {
+			if _, ok := e.active[id]; ok {
+				any = true
+			}
+		}
+		e.mu.Unlock()
+		if !any {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, id := range jobs {
+		_ = e.removePart(parts[id])
+		unlock := e.db.WriteLock()
+		_, _ = e.db.Exec(`DELETE FROM jobs WHERE id=? AND state='cancelled'`, id)
+		unlock()
+	}
+	e.mu.Lock()
+	delete(e.blocked, sourceID)
+	e.mu.Unlock()
+	e.Wake()
+	return nil
 }

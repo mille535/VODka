@@ -69,6 +69,15 @@ func (d *DB) WriteLock() func() {
 	return d.writeMu.Unlock
 }
 
+// TryWriteLock returns nil if the write lock is busy, so routine
+// progress saves can be skipped instead of freezing workers (F16).
+func (d *DB) TryWriteLock() func() {
+	if !d.writeMu.TryLock() {
+		return nil
+	}
+	return d.writeMu.Unlock
+}
+
 // DataDir returns the folder that holds the database file.
 func (d *DB) DataDir() string {
 	return filepath.Dir(d.path)
@@ -195,6 +204,18 @@ var migrations = []migration{
 			`ALTER TABLE items ADD COLUMN country TEXT`,
 			`CREATE INDEX items_country ON items (kind, available, country, id)`,
 			`CREATE INDEX jobs_finished ON jobs (state, finished_at)`,
+		},
+	},
+	{
+		// Migration 6 (review findings): jobs.publish_path records the final
+		// name/size before linking (F7); items.downloaded_at is the permanent
+		// record that an item was downloaded (F23), backfilled from completed jobs.
+		version: 6,
+		stmts: []string{
+			`ALTER TABLE jobs ADD COLUMN publish_path TEXT`,
+			`ALTER TABLE items ADD COLUMN downloaded_at INTEGER`,
+			`CREATE INDEX items_downloaded ON items (downloaded_at)`,
+			`UPDATE items SET downloaded_at=(SELECT COALESCE(MAX(COALESCE(j.finished_at, j.created_at)), j.created_at) FROM jobs j WHERE j.item_id=items.id AND j.state='completed') WHERE EXISTS (SELECT 1 FROM jobs j WHERE j.item_id=items.id AND j.state='completed')`,
 		},
 	},
 }

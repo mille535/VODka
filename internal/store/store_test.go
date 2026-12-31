@@ -21,8 +21,8 @@ func TestOpenCreatesSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v != 5 {
-		t.Errorf("schema version = %d, want 5", v)
+	if v != 6 {
+		t.Errorf("schema version = %d, want 6", v)
 	}
 
 	for _, table := range []string{"sources", "categories", "items", "jobs", "settings"} {
@@ -88,7 +88,7 @@ func TestPragmasOnEveryConnection(t *testing.T) {
 			t.Fatal(err)
 		}
 		if busy != 5000 {
-			t.Errorf("connection %d: busy_timeout = %d, want 5000", i, busy)
+			t.Errorf("connection %d: busy_timeout = %d, want 6000", i, busy)
 		}
 	}
 }
@@ -140,8 +140,8 @@ func TestMigrateIdempotent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v != 5 {
-			t.Errorf("run %d: schema version = %d, want 5", i, v)
+		if v != 6 {
+			t.Errorf("run %d: schema version = %d, want 6", i, v)
 		}
 		db.Close()
 	}

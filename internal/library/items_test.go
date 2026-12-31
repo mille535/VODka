@@ -99,6 +99,11 @@ func seedJob(t *testing.T, db *store.DB, id, itemID int64, state string) {
 		VALUES (?, ?, 1, 'j', ?, ?, 'x', 1)`, id, itemID, state, id); err != nil {
 		t.Fatal(err)
 	}
+	if state == "completed" {
+		if _, err := db.Exec(`UPDATE items SET downloaded_at=1 WHERE id=?`, itemID); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func mustQuery(t *testing.T, l *Library, q ItemQuery) ([]ItemRow, int) {
