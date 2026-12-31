@@ -35,7 +35,7 @@ jobs:
       # Build only (no push): catches Containerfile breakage on every push,
       # for both architectures.
       - name: build container image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Containerfile
